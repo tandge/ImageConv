@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageCms
 
 _FORMAT_EXTENSIONS = {
     "BMP": "bmp",
@@ -153,3 +153,50 @@ def make_transparent_gif(tmp_path: Path) -> Callable[..., Path]:
         return path
 
     return _make_transparent_gif
+
+
+@pytest.fixture
+def make_noise_image(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating an RGB image filled with seeded random noise.
+
+    Noise guarantees that quality differences show up in file size (AC-03);
+    solid-colour samples compress to nearly the same size at any quality.
+    """
+
+    def _make_noise_image(
+        fmt: str = "PNG",
+        size: tuple[int, int] = (64, 64),
+        seed: int = 20261207,
+    ) -> Path:
+        rng = random.Random(seed)
+        img = Image.new("RGB", size)
+        width, height = size
+        img.putdata(
+            [
+                (rng.randrange(256), rng.randrange(256), rng.randrange(256))
+                for _ in range(width * height)
+            ]
+        )
+        path = tmp_path / f"noise_{fmt.lower()}.{_FORMAT_EXTENSIONS[fmt]}"
+        img.save(path, format=fmt)
+        return path
+
+    return _make_noise_image
+
+
+@pytest.fixture
+def make_icc_image(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating an RGB image with an embedded ICC profile.
+
+    The profile is a genuine sRGB profile produced by Pillow's bundled
+    LittleCMS, so the passthrough tests compare real profile bytes.
+    """
+
+    def _make_icc_image(fmt: str = "PNG", size: tuple[int, int] = (16, 16)) -> Path:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        img = Image.new("RGB", size, (12, 34, 56))
+        path = tmp_path / f"icc_{fmt.lower()}.{_FORMAT_EXTENSIONS[fmt]}"
+        img.save(path, format=fmt, icc_profile=profile)
+        return path
+
+    return _make_icc_image
