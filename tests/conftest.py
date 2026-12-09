@@ -87,3 +87,69 @@ def make_corrupt_image(tmp_path: Path) -> Callable[..., Path]:
         return path
 
     return _make_corrupt_image
+
+
+@pytest.fixture
+def make_transparent_png(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating an RGBA PNG: left half opaque, right half transparent.
+
+    Both halves' colours and alphas are configurable, so one factory serves
+    the flatten tests (alpha 255/0) and the binarize tests (partial alpha).
+    """
+
+    def _make_transparent_png(
+        size: tuple[int, int] = (16, 16),
+        opaque_color: tuple[int, int, int] = (255, 0, 0),
+        transparent_color: tuple[int, int, int] = (0, 255, 0),
+        opaque_alpha: int = 255,
+        transparent_alpha: int = 0,
+    ) -> Path:
+        img = Image.new("RGBA", size, (*transparent_color, transparent_alpha))
+        half = Image.new("RGBA", (size[0] // 2, size[1]), (*opaque_color, opaque_alpha))
+        img.paste(half, (0, 0))
+        path = tmp_path / "transparent.png"
+        img.save(path, format="PNG")
+        return path
+
+    return _make_transparent_png
+
+
+@pytest.fixture
+def make_exif_jpg(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating a JPEG carrying an EXIF Orientation tag (default 6).
+
+    The content is deliberately asymmetric -- top row red, the rest blue --
+    so the corrected orientation can be verified by pixel position and not
+    only by the width/height swap.  quality=95 + subsampling=0 keep the
+    solid-colour blocks near-exact for the tolerance-based assertions.
+    """
+
+    def _make_exif_jpg(size: tuple[int, int] = (16, 8), orientation: int = 6) -> Path:
+        img = Image.new("RGB", size, (0, 0, 255))
+        img.paste(Image.new("RGB", (size[0], 1), (255, 0, 0)), (0, 0))
+        exif = img.getexif()
+        exif[0x0112] = orientation
+        path = tmp_path / "exif_orientation.jpg"
+        img.save(path, format="JPEG", exif=exif.tobytes(), quality=95, subsampling=0)
+        return path
+
+    return _make_exif_jpg
+
+
+@pytest.fixture
+def make_transparent_gif(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating a single-frame GIF in P mode with a transparent index.
+
+    Index 0 (red) is opaque and covers the left half; index 1 (green) is
+    declared transparent via the GIF transparency flag.
+    """
+
+    def _make_transparent_gif(size: tuple[int, int] = (16, 16)) -> Path:
+        img = Image.new("P", size, 1)
+        img.putpalette([255, 0, 0, 0, 255, 0] + [0, 0, 0] * 254)
+        img.paste(Image.new("P", (size[0] // 2, size[1]), 0), (0, 0))
+        path = tmp_path / "transparent.gif"
+        img.save(path, format="GIF", transparency=1)
+        return path
+
+    return _make_transparent_gif
