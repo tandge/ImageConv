@@ -29,7 +29,7 @@ def test_format_save_params_table_matches_architecture():
         "TIFF": {},
         "GIF": {},  # saved via gifops.save_gif since T-006
     }
-    assert ICC_PASSTHROUGH_FORMATS == frozenset({"JPEG", "PNG", "TIFF"})
+    assert ICC_PASSTHROUGH_FORMATS == frozenset({"JPEG", "PNG", "TIFF", "WEBP"})
 
 
 # --- five format branches ----------------------------------------------------
@@ -88,7 +88,7 @@ def test_jpg_alias_maps_to_jpeg(make_image, spelling, tmp_path):
 # --- ICC profile handling ----------------------------------------------------
 
 
-@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "TIFF"])
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "TIFF", "WEBP"])
 def test_icc_profile_passthrough_matches_original(make_icc_image, fmt, tmp_path):
     img = load_image(make_icc_image("PNG"))
     original = img.info["icc_profile"]  # fixture sanity: source carries ICC

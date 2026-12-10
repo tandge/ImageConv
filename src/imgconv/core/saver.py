@@ -26,7 +26,8 @@ __all__ = [
 #: (ARCHITECTURE.md section 4).  TIFF/BMP rely on Pillow's defaults
 #: (uncompressed TIFF, plain BMP).  GIF saving is delegated to
 #: :func:`imgconv.core.gifops.save_gif` (P mode + transparency; multi-frame
-#: sequences reach it directly from the converter).
+#: sequences reach it directly from the converter).  ICC passthrough targets
+#: are listed in :data:`ICC_PASSTHROUGH_FORMATS`.
 FORMAT_SAVE_PARAMS: dict[str, dict[str, Any]] = {
     "JPEG": {"quality": 85},
     "WEBP": {"quality": 85},
@@ -38,9 +39,9 @@ FORMAT_SAVE_PARAMS: dict[str, dict[str, Any]] = {
 
 #: Formats whose encoder accepts an embedded ICC profile.  For these, a
 #: profile found in ``img.info["icc_profile"]`` is forwarded to the encoder
-#: unless ``params`` provides ``icc_profile`` explicitly.  BMP (and GIF, once
-#: T-006 lands) silently drop the profile.
-ICC_PASSTHROUGH_FORMATS: frozenset[str] = frozenset({"JPEG", "PNG", "TIFF"})
+#: unless ``params`` provides ``icc_profile`` explicitly.  BMP and GIF
+#: silently drop the profile (PRD: ICC passthrough to PNG/JPG/WEBP/TIFF).
+ICC_PASSTHROUGH_FORMATS: frozenset[str] = frozenset({"JPEG", "PNG", "TIFF", "WEBP"})
 
 #: Convenience spellings accepted on top of the canonical Pillow names used as
 #: keys above.
