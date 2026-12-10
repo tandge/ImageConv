@@ -2,6 +2,8 @@
 
 Covers the gifops unit API and the converter's GIF wiring (first-frame
 extraction, quantisation + transparency, GIF->GIF frame preservation).
+T-013 adds the ``--frames all`` per-frame export tests (multi-frame GIF,
+multi-page TIFF, static-image parity, ADR-09 transparency read-back).
 All samples come from the conftest.py factories generated at runtime.
 """
 
@@ -10,6 +12,8 @@ from __future__ import annotations
 import pytest
 from PIL import Image
 
+from imgconv.cli.main import main
+from imgconv.core.batch import run_batch
 from imgconv.core.converter import ConvertOptions, convert_one
 from imgconv.core.errors import EncodeError
 from imgconv.core.gifops import (
@@ -177,3 +181,116 @@ def test_save_gif_unwritable_target_raises_encode_error(make_image, tmp_path):
     with pytest.raises(EncodeError) as excinfo:
         save_gif(load_image(make_image("PNG")), dst)
     assert str(dst) in str(excinfo.value)
+
+
+# --- T-013: --frames all per-frame export (AC-08) ------------------------------
+
+
+def test_frames_all_exports_numbered_files_for_animated_gif(make_animated_gif, tmp_path):
+    src = make_animated_gif(frames=4)
+    dst = tmp_path / "out.png"
+    record = convert_one(src, dst, "PNG", ConvertOptions(frames="all"))
+    assert record.status == "success"
+    expected = [tmp_path / f"out_frame{index:03d}.png" for index in range(1, 5)]
+    assert [path.name for path in sorted(tmp_path.glob("out_frame*.png"))] == [
+        path.name for path in expected
+    ]  # 4 files == source frame count, 3-digit counter from 001
+    assert not dst.exists()  # multi-frame sources never write the plain target
+    for index, path in enumerate(expected):
+        with Image.open(path) as frame_file:
+            assert frame_file.format == "PNG"
+            assert getattr(frame_file, "n_frames", 1) == 1
+            assert frame_file.convert("RGB").getpixel((0, 0)) == FRAME_COLORS[index]
+    assert record.dst == expected[0]  # record points at frame 001
+    assert record.out_size == sum(path.stat().st_size for path in expected)
+
+
+def test_frames_all_exports_every_tiff_page(make_multipage_tiff, tmp_path):
+    src = make_multipage_tiff(pages=3)
+    record = convert_one(src, tmp_path / "out.png", "PNG", ConvertOptions(frames="all"))
+    assert record.status == "success"
+    written = sorted(tmp_path.glob("out_frame*.png"))
+    assert [path.name for path in written] == [
+        "out_frame001.png",
+        "out_frame002.png",
+        "out_frame003.png",
+    ]  # one file per page
+    for index, path in enumerate(written):
+        with Image.open(path) as page:
+            assert page.format == "PNG"
+            assert page.convert("RGB").getpixel((0, 0)) == ((index * 70) % 256, 10, 200)
+
+
+def test_frames_all_and_first_produce_identical_output_for_static_image(make_image, tmp_path):
+    src = make_image("PNG")
+    first_dst = tmp_path / "first" / "sample_png.gif"
+    all_dst = tmp_path / "all" / "sample_png.gif"
+    assert convert_one(src, first_dst, "GIF", ConvertOptions(frames="first")).status == "success"
+    assert convert_one(src, all_dst, "GIF", ConvertOptions(frames="all")).status == "success"
+    assert first_dst.exists() and all_dst.exists()  # plain name, no _frame001 suffix
+    assert not (tmp_path / "all" / "sample_png_frame001.gif").exists()
+    assert first_dst.read_bytes() == all_dst.read_bytes()
+
+
+def test_frames_all_gif_target_exports_each_frame_as_single_frame_gif(make_animated_gif, tmp_path):
+    src = make_animated_gif(frames=4)
+    record = convert_one(src, tmp_path / "out.gif", "GIF", ConvertOptions(frames="all"))
+    assert record.status == "success"
+    written = sorted(tmp_path.glob("out_frame*.gif"))
+    assert len(written) == 4  # per-frame files, contrasting AC-10's one 4-frame file
+    assert not (tmp_path / "out.gif").exists()
+    for index, path in enumerate(written):
+        with Image.open(path) as frame_file:
+            assert frame_file.format == "GIF"
+            assert frame_file.n_frames == 1
+            assert frame_file.mode == "P"
+            assert frame_file.convert("RGB").getpixel((0, 0)) == FRAME_COLORS[index]
+
+
+def test_frames_all_keeps_frame_transparency_adr09(tmp_path):
+    frames = []
+    for color in ((255, 0, 0), (0, 0, 255)):
+        rgba = Image.new("RGBA", (8, 8), (*color, 0))  # fully transparent
+        rgba.paste(Image.new("RGBA", (4, 8), (*color, 255)), (0, 0))  # left half opaque
+        frames.append(apply_gif_transparency(rgba))
+    src = tmp_path / "transparent_anim.gif"
+    frames[0].save(src, format="GIF", save_all=True, append_images=frames[1:], loop=0)
+    record = convert_one(src, tmp_path / "out.gif", "GIF", ConvertOptions(frames="all"))
+    assert record.status == "success"
+    written = sorted(tmp_path.glob("out_frame*.gif"))
+    assert len(written) == 2
+    for index, path in enumerate(written):
+        with Image.open(path) as frame_file:
+            # ADR-09: the transparency index is read back from info, never assumed
+            assert "transparency" in frame_file.info
+            transparency = frame_file.info["transparency"]
+            assert frame_file.getpixel((7, 0)) == transparency  # right half transparent
+            assert frame_file.getpixel((0, 0)) != transparency  # left half opaque
+            assert frame_file.convert("RGB").getpixel((0, 0)) == ((255, 0, 0), (0, 0, 255))[index]
+
+
+def test_cli_frames_all_exports_numbered_files(make_animated_gif, tmp_path):
+    src = make_animated_gif(frames=4)
+    out = tmp_path / "out"
+    assert main(["-i", str(src), "-o", str(out), "-f", "png", "--frames", "all"]) == 0
+    assert [path.name for path in sorted(out.glob("animated_4_frame*.png"))] == [
+        "animated_4_frame001.png",
+        "animated_4_frame002.png",
+        "animated_4_frame003.png",
+        "animated_4_frame004.png",
+    ]
+
+
+def test_batch_frames_all_exports_numbered_files_in_structure(make_animated_gif, tmp_path):
+    src = make_animated_gif(frames=3)
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    src.rename(in_dir / "anim.gif")
+    report = run_batch(in_dir, tmp_path / "out", "png", ConvertOptions(frames="all"))
+    assert (report.success_count, report.failed_count, report.skipped_count) == (1, 0, 0)
+    written = sorted((tmp_path / "out").glob("anim_frame*.png"))
+    assert [path.name for path in written] == [
+        "anim_frame001.png",
+        "anim_frame002.png",
+        "anim_frame003.png",
+    ]

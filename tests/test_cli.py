@@ -152,13 +152,6 @@ def test_batch_overwrite_flag_replaces_existing_outputs(tmp_path):
         assert img.size == (8, 8)  # a real image replaced the stale bytes
 
 
-def test_frames_all_deferred_exits_2(make_image, tmp_path, capsys):
-    src = make_image("PNG")
-    argv = ["-i", str(src), "-o", str(tmp_path / "out"), "-f", "png", "--frames", "all"]
-    assert main(argv) == 2
-    assert "暂不支持" in capsys.readouterr().err
-
-
 # --- same-format guard (--force) -----------------------------------------------
 
 

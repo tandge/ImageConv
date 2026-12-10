@@ -7,6 +7,13 @@
 GIF targets additionally go through ``gifops`` (quantisation, transparency,
 frame extraction); GIF-to-GIF re-encodes every frame via ``save_all``.
 
+With ``opts.frames == "all"`` (T-013) an animated source -- multi-frame GIF,
+multi-page TIFF -- is instead exported frame by frame as
+``<dst stem>_frame001.<ext>`` (3-digit counter from 001); frames come from
+``gifops.extract_frames`` (ADR-08 filename re-open contract), never from a
+second frame-walking implementation.  Static sources convert normally,
+identical to ``frames="first"``.
+
 Any ``ImageConvError`` raised along the way is converted into a ``FileRecord``
 with ``status="failed"``; conversion errors never propagate to the caller
 (NFR-05 batch error isolation is built on top of this guarantee).
@@ -121,6 +128,57 @@ def _to_single_gif_frame(img: Image.Image) -> Image.Image:
     return quantize_to_palette(img)
 
 
+def _save_single_frame(img: Image.Image, dst: Path, fmt: str, opts: ConvertOptions) -> None:
+    """Run the shared single-frame pipeline for one image (T-013 refactor).
+
+    EXIF orientation -> colour normalisation -> GIF quantisation/transparency
+    or alpha flattening -> parameter-table save.  Used by the classic
+    first-frame path and by every exported frame of ``--frames all``, so both
+    modes share exactly one preprocessing chain.
+    """
+    img = apply_exif_orientation(img)
+    img = normalize_color_mode(img)
+    if fmt == "GIF":
+        img = _to_single_gif_frame(img)
+    elif fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
+        img = flatten_alpha(img, opts.bg)
+    save_image(img, dst, fmt, _save_params(fmt, opts))
+
+
+def _export_all_frames(
+    img: Image.Image,
+    src: Path,
+    dst: Path,
+    fmt: str,
+    opts: ConvertOptions,
+    started: float,
+) -> FileRecord:
+    """Export every frame of an animated source as ``<stem>_frameNNN.<ext>`` (T-013).
+
+    Frames come from :func:`imgconv.core.gifops.extract_frames` (ARCHITECTURE
+    v1.1 contract: independent loaded copies; the closed-file image is
+    re-opened once via ``img.filename``, within the ADR-08 budget) -- no
+    second frame-walking implementation exists.  ``<stem>`` follows the
+    (conflict-resolved) target stem, so a ``_1`` disambiguation suffix from
+    T-010 carries over to the whole frame group.  The record's ``dst`` points
+    at frame 001 and ``out_size`` sums every written frame.
+    """
+    frames = extract_frames(img)
+    first_dst = dst.with_name(f"{dst.stem}_frame001{dst.suffix}")
+    total_size = 0
+    for index, frame in enumerate(frames, start=1):
+        frame_dst = dst.with_name(f"{dst.stem}_frame{index:03d}{dst.suffix}")
+        _save_single_frame(frame, frame_dst, fmt, opts)
+        total_size += frame_dst.stat().st_size
+    return FileRecord(
+        src=src,
+        dst=first_dst,
+        status="success",
+        duration_ms=_elapsed_ms(started),
+        out_size=total_size,
+    )
+
+
 def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRecord:
     """Convert the single image at *src* to *fmt* and write it to *dst*.
 
@@ -136,6 +194,10 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     - Same-format conversions run directly here; ``--force`` enforcement
       belongs to the CLI layer (T-007).
     - *fmt* accepts CLI spellings (``"jpg"``) via the saver's alias map.
+    - ``opts.frames == "all"`` (T-013): an animated source (multi-frame GIF,
+      multi-page TIFF) is exported frame by frame as ``<stem>_frameNNN.<ext>``
+      via :func:`_export_all_frames`; a static source converts normally,
+      identical to ``frames="first"``.
 
     Never raises for conversion errors: any ``ImageConvError`` becomes
     ``FileRecord(status="failed")`` with ``str(exc)`` as the reason.
@@ -147,19 +209,15 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     try:
         img = load_image(src)
         animated = is_animated(img)  # closed-file safe (re-opens when needed)
+        if opts.frames == "all" and animated:
+            return _export_all_frames(img, src, dst, fmt, opts, started)
         if fmt == "GIF" and (img.format or "").upper() == "GIF":
             # GIF -> GIF: faithful re-encode, every frame preserved.
             save_gif(extract_frames(img), dst, save_all=True)
         else:
             if animated:
                 img = extract_first_frame(img)
-            img = apply_exif_orientation(img)
-            img = normalize_color_mode(img)
-            if fmt == "GIF":
-                img = _to_single_gif_frame(img)
-            elif fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
-                img = flatten_alpha(img, opts.bg)
-            save_image(img, dst, fmt, _save_params(fmt, opts))
+            _save_single_frame(img, dst, fmt, opts)
     except ImageConvError as exc:
         return FileRecord(
             src=src,

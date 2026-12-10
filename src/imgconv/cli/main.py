@@ -10,8 +10,9 @@ sections 3/5/6/9):
 - single-file: same-format conversion requires ``--force`` (enforced in the
   CLI layer, per T-005); batch: same-format files are skipped per file
   unless ``--force`` (decided inside ``run_batch`` via ``opts.force``);
-- directory input runs the batch pipeline (T-009); ``--frames all`` (P1,
-  T-013) is rejected with exit code 2;
+- directory input runs the batch pipeline (T-009); ``--frames all`` (T-013)
+  exports every frame of an animated source (multi-frame GIF / multi-page
+  TIFF) as ``<原名>_frameNNN.<ext>``; static images convert normally;
 - ``--report <path>`` (T-012, FR-07) writes the batch JSON report (UTF-8,
   ``ensure_ascii=False``, indent 2); without it only the console summary
   (:meth:`BatchReport.summary`) is printed.  A report write failure is
@@ -118,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--frames",
         choices=("first", "all"),
         default="first",
-        help="多帧输入处理:first=仅首帧;all=逐帧导出(P1,暂不支持)",
+        help="多帧输入处理:first=仅首帧;all=逐帧导出为 <原名>_frameNNN.<ext>",
     )
     parser.add_argument(
         "-r",
@@ -229,9 +230,6 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if missing:
             parser.error("the following arguments are required: " + ", ".join(missing))
-        if args.frames == "all":
-            print("错误:--frames all 暂不支持,该能力按计划在 P1 交付", file=sys.stderr)
-            return EXIT_PARAM_ERROR
         src = Path(args.input)
         opts = ConvertOptions(
             quality=args.quality,
