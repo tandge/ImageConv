@@ -12,6 +12,10 @@ sections 3/5/6/9):
   unless ``--force`` (decided inside ``run_batch`` via ``opts.force``);
 - directory input runs the batch pipeline (T-009); ``--frames all`` (P1,
   T-013) is rejected with exit code 2;
+- ``--report <path>`` (T-012, FR-07) writes the batch JSON report (UTF-8,
+  ``ensure_ascii=False``, indent 2); without it only the console summary
+  (:meth:`BatchReport.summary`) is printed.  A report write failure is
+  handled as a FileSystemError (exit 3), never a crash;
 - stdout/stderr are reconfigured to UTF-8 at entry (ARCHITECTURE.md
   section 9, Windows console).
 
@@ -28,7 +32,7 @@ from pathlib import Path
 from imgconv import __version__
 from imgconv.core.batch import run_batch
 from imgconv.core.converter import ConvertOptions, convert_one
-from imgconv.core.errors import ImageConvError
+from imgconv.core.errors import FileSystemError, ImageConvError
 from imgconv.core.loader import detect_format
 from imgconv.core.report import BatchReport
 from imgconv.core.saver import normalize_format
@@ -106,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="同格式也强制重编码")
     parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的输出文件")
     parser.add_argument(
+        "--report",
+        metavar="PATH",
+        help="将批量报告(JSON)写入指定路径;未指定时仅输出控制台汇总",
+    )
+    parser.add_argument(
         "--frames",
         choices=("first", "all"),
         default="first",
@@ -147,11 +156,35 @@ def aggregate_batch_exit_code(report: BatchReport) -> int:
     return EXIT_PARTIAL_FAILURE
 
 
-def _run_batch_flow(src: Path, out_dir: Path, fmt_spelling: str, opts: ConvertOptions) -> int:
-    """Directory input: run the batch pipeline and map its outcome to exit codes.
+def _write_report(report: BatchReport, report_path: str) -> int:
+    """Write *report* as the JSON document to *report_path* (T-012, FR-07).
 
-    Failures and skips are printed per file (reasons only), followed by a
-    one-line summary.  The exit code comes from
+    The text is UTF-8 with ``ensure_ascii=False`` (Chinese filenames stay
+    readable).  Write failures surface as FileSystemError on stderr and
+    ``EXIT_FILE_FAILED`` instead of crashing; the exit-code aggregation of
+    the batch itself is the caller's business.
+    """
+    try:
+        Path(report_path).write_text(report.to_json(), encoding="utf-8")
+    except OSError as exc:
+        error = FileSystemError(report_path, f"cannot write report file: {exc}")
+        print(f"错误:{error}", file=sys.stderr)
+        return EXIT_FILE_FAILED
+    return EXIT_SUCCESS
+
+
+def _run_batch_flow(
+    src: Path,
+    out_dir: Path,
+    fmt_spelling: str,
+    opts: ConvertOptions,
+    report_path: str | None,
+) -> int:
+    """Directory input: run the batch pipeline, report, map the exit code.
+
+    The console output is exactly :meth:`BatchReport.summary` (counts line
+    plus one line per failed file, T-012); with ``--report`` the JSON
+    document is written afterwards (T-012).  The exit code comes from
     :func:`aggregate_batch_exit_code` (T-011): 0 when nothing failed, 1
     partial failure, 3 when every file failed.  Output names are sanitised
     (ADR-06/NFR-04); existing targets get ``_1``/``_2`` suffixes unless
@@ -162,15 +195,9 @@ def _run_batch_flow(src: Path, out_dir: Path, fmt_spelling: str, opts: ConvertOp
     except ImageConvError as exc:
         print(f"错误:{exc}", file=sys.stderr)
         return EXIT_FILE_FAILED
-    for record in report.records:
-        if record.status == "failed":
-            print(f"错误:{record.reason}", file=sys.stderr)
-        elif record.status == "skipped":
-            print(f"跳过:{record.reason}", file=sys.stdout)
-    print(
-        f"批量完成:成功 {report.success_count} / 失败 {report.failed_count}"
-        f" / 跳过 {report.skipped_count}(共 {report.total} 个文件)"
-    )
+    print(report.summary())
+    if report_path is not None and _write_report(report, report_path) != EXIT_SUCCESS:
+        return EXIT_FILE_FAILED
     return aggregate_batch_exit_code(report)
 
 
@@ -181,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     into the return value so tests can call ``main(argv)`` directly
     (ARCHITECTURE.md section 8).  Conversion failures never raise:
     ``convert_one`` turns every ``ImageConvError`` into a failed
-    ``FileRecord``.
+    ``FileRecord``.  ``--report`` (T-012) writes the JSON report for both
+    flows (a single file yields a one-record report).
     """
     _reconfigure_stdio()
     parser = build_parser()
@@ -215,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
             frames=args.frames,
         )
         if src.is_dir():
-            return _run_batch_flow(src, Path(args.output), args.format, opts)
+            return _run_batch_flow(src, Path(args.output), args.format, opts, args.report)
         fmt = normalize_format(args.format)
         detected = detect_format(src)  # content wins over extension; None on failure
         if detected is not None and detected == fmt and not args.force:
@@ -229,6 +257,10 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:  # argparse: --help success path / usage errors
         code = exc.code
         return code if isinstance(code, int) else 0
+    if args.report is not None:
+        single_report = BatchReport(records=[record])
+        if _write_report(single_report, args.report) != EXIT_SUCCESS:
+            return EXIT_FILE_FAILED
     if record.status != "success":
         print(f"错误:{record.reason}", file=sys.stderr)
         return EXIT_FILE_FAILED

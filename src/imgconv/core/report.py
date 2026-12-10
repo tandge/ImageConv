@@ -1,14 +1,21 @@
-"""Batch report data structure (ARCHITECTURE.md sections 3/4).
+"""Batch report data structure (ARCHITECTURE.md sections 3/4, FR-07).
 
 :class:`BatchReport` aggregates the ``FileRecord`` entries produced by
-``imgconv.core.batch.run_batch`` and exposes the success/failed/skipped
-counts the CLI needs.  JSON serialisation (``to_json()`` with per-record
-status/duration/size/reason) is delivered with T-012 (报告) together with
-the ``--report`` flag.
+``imgconv.core.batch.run_batch`` and renders every consumer-facing view of
+the batch outcome from that one record list (T-012):
+
+- :meth:`BatchReport.summary` -- console summary: success/failed/skipped
+  counts plus one line per failed file (AC-06 "失败文件路径与原因");
+- :meth:`BatchReport.to_json` -- the ``--report`` JSON document: per-file
+  src/dst/status/duration_ms/out_size/reason.
+
+Both views derive their numbers from the same count properties, so the
+console output and the JSON report can never disagree (T-012 同源 rule).
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 from imgconv.core.converter import FileRecord
@@ -43,3 +50,47 @@ class BatchReport:
     @property
     def skipped_count(self) -> int:
         return sum(1 for record in self.records if record.status == "skipped")
+
+    def summary(self) -> str:
+        """Build the console summary (FR-07): counts line + failed details.
+
+        One line per failed record lists file and reason; the conversion
+        pipeline embeds the offending path in every failed reason
+        (``"<path>: <reason>"``, see ``convert_one``), so AC-06's
+        "失败文件路径与原因" holds by construction.
+        """
+        lines = [
+            f"批量完成:成功 {self.success_count} / 失败 {self.failed_count}"
+            f" / 跳过 {self.skipped_count}(共 {self.total} 个文件)"
+        ]
+        for record in self.records:
+            if record.status == "failed":
+                lines.append(f"失败:{record.reason}")
+        return "\n".join(lines)
+
+    def to_json(self) -> str:
+        """Serialise the batch outcome to a JSON document (FR-07, ``--report``).
+
+        Per record: src, dst, status, duration_ms, out_size, reason.
+        ``ensure_ascii=False`` keeps non-ASCII filenames readable -- callers
+        must write the text with ``encoding="utf-8"``.  The counts reuse the
+        same properties as :meth:`summary`, so both views stay 同源 (T-012).
+        """
+        payload = {
+            "total": self.total,
+            "success_count": self.success_count,
+            "failed_count": self.failed_count,
+            "skipped_count": self.skipped_count,
+            "records": [
+                {
+                    "src": str(record.src),
+                    "dst": str(record.dst),
+                    "status": record.status,
+                    "duration_ms": record.duration_ms,
+                    "out_size": record.out_size,
+                    "reason": record.reason,
+                }
+                for record in self.records
+            ],
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)

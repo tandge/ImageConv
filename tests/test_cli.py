@@ -50,6 +50,7 @@ def test_help_documents_every_parameter(capsys):
         "--bg",
         "--force",
         "--overwrite",
+        "--report",
         "--frames",
         "--version",
     ):

@@ -65,8 +65,8 @@ def test_batch_with_corrupt_file_exits_1_and_reason_is_available(
     assert main(["-i", str(in_dir), "-o", str(out), "-f", "jpg"]) == 1
     assert (out / "ok.jpg").exists()  # batch continued past the failure
     assert not (out / "corrupt.jpg").exists()
-    err = capsys.readouterr().err
-    assert "corrupt.jpg" in err  # TC-AC06-02: failure path + reason accessible
+    out_text = capsys.readouterr().out
+    assert "corrupt.jpg" in out_text  # TC-AC06-02: failed file + reason in the summary
 
 
 def test_batch_all_corrupt_exits_3(tmp_path, make_corrupt_image):
