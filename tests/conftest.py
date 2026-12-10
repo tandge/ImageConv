@@ -203,6 +203,26 @@ def make_icc_image(tmp_path: Path) -> Callable[..., Path]:
 
 
 @pytest.fixture
+def make_cmyk_jpg(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating a CMYK JPEG (TEST_PLAN section 5, RB-01).
+
+    CMYK sources exercise the ``normalize_color_mode`` branch on a colour
+    mode no other factory produces; JPEG reload keeps the CMYK mode so the
+    conversion path (CMYK -> RGB) is the real production path.
+    """
+
+    def _make_cmyk_jpg(
+        size: tuple[int, int] = (16, 16),
+        cmyk: tuple[int, int, int, int] = (0, 200, 200, 0),
+    ) -> Path:
+        path = tmp_path / "cmyk.jpg"
+        Image.new("CMYK", size, cmyk).save(path, format="JPEG")
+        return path
+
+    return _make_cmyk_jpg
+
+
+@pytest.fixture
 def make_mixed_tree(tmp_path: Path) -> Callable[..., Path]:
     """Factory creating a mixed directory tree (TEST_PLAN section 5, AC-04).
 

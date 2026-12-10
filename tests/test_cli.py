@@ -10,11 +10,14 @@ runtime; no binary fixtures are committed.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 from PIL import Image
 
 import imgconv
-from imgconv.cli.main import main
+from imgconv.cli.main import _reconfigure_stdio, main
+from imgconv.core.errors import FileSystemError
 from imgconv.core.loader import load_image
 
 # --- T-001: version / help basics ---------------------------------------------
@@ -239,3 +242,51 @@ def test_lossless_option_reaches_webp_encoder(make_noise_image, tmp_path):
         assert out.format == "WEBP"
         expected = load_image(src).convert("RGB").tobytes()
         assert out.convert("RGB").tobytes() == expected
+
+
+# --- T-015: CLI branch coverage (fatal batch error / report failure / stdio) ----
+
+
+def test_batch_flow_fatal_error_exits_3(tmp_path, capsys, monkeypatch):
+    # T-015 branch: run_batch raising ImageConvError -> stderr + exit 3, no crash.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+
+    def broken_run_batch(src, out_dir, fmt, opts):
+        raise FileSystemError(in_dir, "no permission to scan")
+
+    monkeypatch.setattr("imgconv.cli.main.run_batch", broken_run_batch)
+    assert main(["-i", str(in_dir), "-o", str(tmp_path / "out"), "-f", "png"]) == 3
+    assert "no permission to scan" in capsys.readouterr().err
+
+
+def test_batch_report_write_failure_exits_3(tmp_path, capsys):
+    # T-015 branch: --report to an unwritable path maps to exit 3, batch still ran.
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "top.png")
+    blocker = tmp_path / "blocker"  # an existing file, not a directory
+    blocker.write_text("a file, not a directory", encoding="utf-8")
+    argv = [
+        "-i",
+        str(in_dir),
+        "-o",
+        str(tmp_path / "out"),
+        "-f",
+        "jpg",
+        "--report",
+        str(blocker / "report.json"),
+    ]
+    assert main(argv) == 3
+    assert "report.json" in capsys.readouterr().err
+
+
+def test_reconfigure_stdio_tolerates_broken_streams(monkeypatch):
+    # T-015 branch: streams without a working reconfigure() are skipped silently.
+    class Frozen:
+        def reconfigure(self, **kwargs):
+            raise ValueError("stream is closed/frozen")
+
+    monkeypatch.setattr(sys, "stdout", Frozen())
+    monkeypatch.setattr(sys, "stderr", Frozen())
+    _reconfigure_stdio()  # must not raise

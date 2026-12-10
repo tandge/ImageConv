@@ -111,3 +111,20 @@ def test_image_conv_error_from_batch_step_is_isolated(tmp_path, monkeypatch):
     reason = report.records[0].reason
     assert "detector meltdown" in reason
     assert "a.bmp" in reason
+
+
+# --- T-015: ImageConvError message branches (errors.py _build_message) ----------
+
+
+def test_error_message_without_path_is_bare_reason():
+    # T-015 branch: path=None (non-file error) renders the reason only.
+    exc = DecodeError(None, "boom without a file")
+    assert str(exc) == "boom without a file"
+    assert exc.path is None
+
+
+def test_error_message_without_reason_is_bare_path():
+    # T-015 branch: empty reason renders the offending path only.
+    exc = DecodeError(Path("a.png"), "")
+    assert str(exc) == "a.png"
+    assert exc.reason == ""

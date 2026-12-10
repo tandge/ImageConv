@@ -91,3 +91,10 @@ def test_batch_all_non_image_exits_0(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "跳过" in captured.out  # skips are reported, not treated as failures
     assert not (out / "readme.png").exists()
+
+
+def test_batch_empty_input_directory_exits_0(tmp_path, capsys):
+    # TEST_PLAN RB-08: an empty directory batch has nothing failed -> exit 0.
+    in_dir = _make_input_dir(tmp_path)
+    assert main(["-i", str(in_dir), "-o", str(tmp_path / "out"), "-f", "png"]) == 0
+    assert "批量完成" in capsys.readouterr().out

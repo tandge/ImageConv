@@ -133,5 +133,16 @@ def test_decompression_bomb_raises_decode_error(tmp_path):
     assert "decompression bomb" in str(excinfo.value).lower()
 
 
+def test_truncated_supported_file_raises_decode_error(tmp_path):
+    # T-015 branch: load_image maps the OSError of a truncated decode to DecodeError.
+    src = tmp_path / "truncated.png"
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(src, format="PNG")
+    raw = src.read_bytes()
+    src.write_bytes(raw[: len(raw) // 2])  # header ok, data cut mid-IDAT
+    with pytest.raises(DecodeError) as excinfo:
+        load_image(src)
+    assert "failed to decode image" in str(excinfo.value)
+
+
 def test_supported_formats_constant():
     assert set(SUPPORTED_FORMATS) == set(SIX_FORMATS)

@@ -15,11 +15,12 @@ from PIL import Image
 from imgconv.cli.main import main
 from imgconv.core.batch import run_batch
 from imgconv.core.converter import ConvertOptions, convert_one
-from imgconv.core.errors import EncodeError
+from imgconv.core.errors import DecodeError, EncodeError, FileSystemError
 from imgconv.core.gifops import (
     apply_gif_transparency,
     extract_first_frame,
     extract_frames,
+    is_animated,
     quantize_to_palette,
     save_gif,
 )
@@ -294,3 +295,57 @@ def test_batch_frames_all_exports_numbered_files_in_structure(make_animated_gif,
         "anim_frame002.png",
         "anim_frame003.png",
     ]
+
+
+# --- T-015: gifops branch coverage (ADR-08 handle acquisition / save_gif guards) ---
+
+
+def test_frame_helpers_accept_open_file_handles(make_animated_gif):
+    # T-015 branch: _acquire/is_animated use an image whose backing file is open.
+    with Image.open(make_animated_gif(frames=3)) as img:
+        assert is_animated(img) is True
+        frames = extract_frames(img)
+    assert len(frames) == 3
+    assert frames[0].size == (16, 16)
+
+
+def test_in_memory_image_is_static_single_frame():
+    # T-015 branch: an image without filename reports static / one frame (no re-open).
+    img = Image.new("RGB", (8, 8), (10, 20, 30))
+    assert is_animated(img) is False
+    assert len(extract_frames(img)) == 1
+    assert extract_first_frame(img).convert("RGB").tobytes() == img.tobytes()
+
+
+def test_extract_frames_raises_when_source_file_disappears(make_animated_gif):
+    # ADR-08: multi-frame navigation re-opens img.filename; gone file -> DecodeError.
+    src = make_animated_gif(frames=3)
+    img = load_image(src)
+    src.unlink()  # load_image closed the handle, so unlink succeeds on Windows
+    with pytest.raises(DecodeError) as excinfo:
+        extract_frames(img)
+    assert "cannot re-open multi-frame source" in str(excinfo.value)
+
+
+def test_is_animated_raises_when_source_file_disappears(make_animated_gif):
+    # T-015 branch: is_animated's re-open failure maps to DecodeError as well.
+    src = make_animated_gif(frames=3)
+    img = load_image(src)
+    src.unlink()
+    with pytest.raises(DecodeError):
+        is_animated(img)
+
+
+def test_save_gif_blocked_parent_directory_raises_filesystem_error(make_image, tmp_path):
+    # T-015 branch: save_gif propagates a mkdir failure as FileSystemError.
+    blocker = tmp_path / "blocker.gif"
+    blocker.write_bytes(b"not a directory")
+    with pytest.raises(FileSystemError):
+        save_gif(load_image(make_image("PNG")), blocker / "out.gif")
+
+
+def test_save_gif_empty_frame_sequence_raises_encode_error(tmp_path):
+    # T-015 branch: save_gif on an empty frame list raises EncodeError, no crash.
+    with pytest.raises(EncodeError) as excinfo:
+        save_gif([], tmp_path / "empty.gif", save_all=True)
+    assert "no frames" in str(excinfo.value)

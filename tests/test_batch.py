@@ -232,6 +232,20 @@ def test_run_batch_nonexistent_input_raises_file_system_error(tmp_path):
         run_batch(tmp_path / "ghost", tmp_path / "out", "png", ConvertOptions())
 
 
+def test_run_batch_empty_directory_yields_empty_report(tmp_path):
+    # TEST_PLAN RB-08: an empty input directory produces a 0-file report.
+    in_dir = tmp_path / "empty"
+    in_dir.mkdir()
+    report = run_batch(in_dir, tmp_path / "out", "png", ConvertOptions())
+    assert (report.total, report.success_count, report.failed_count, report.skipped_count) == (
+        0,
+        0,
+        0,
+        0,
+    )
+    assert report.records == []
+
+
 # --- sanitize_filename / resolve_conflict (T-010, ADR-06/NFR-04) -------------------
 
 
