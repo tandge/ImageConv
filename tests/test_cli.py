@@ -1,9 +1,23 @@
-"""T-001 minimal CLI tests: --version output matches the package version (AC-07)."""
+"""T-001/T-007 CLI tests (ARCHITECTURE.md section 8: main(argv) called directly).
+
+T-001 established ``--version``/``--help``; T-007 adds the full PRD 4.2
+argument surface, the single-file conversion flow and the exit-code contract
+(AC-07: ``--help`` documents every parameter, invalid parameters exit 2;
+ARCHITECTURE.md section 6: 0 success / 2 parameter error / 3 file failure in
+this task).  All samples come from the conftest.py factories generated at
+runtime; no binary fixtures are committed.
+"""
+
+from __future__ import annotations
 
 import pytest
+from PIL import Image
 
 import imgconv
 from imgconv.cli.main import main
+from imgconv.core.loader import load_image
+
+# --- T-001: version / help basics ---------------------------------------------
 
 
 def test_version_prints_package_version(capsys):
@@ -13,7 +27,180 @@ def test_version_prints_package_version(capsys):
 
 
 def test_help_exits_success(capsys):
-    with pytest.raises(SystemExit) as excinfo:
-        main(["--help"])
-    assert excinfo.value.code == 0
+    assert main(["--help"]) == 0
     assert "usage:" in capsys.readouterr().out.lower()
+
+
+# --- AC-07: help completeness & parameter validation (exit 2) -----------------
+
+
+def test_help_documents_every_parameter(capsys):
+    main(["--help"])
+    out = capsys.readouterr().out
+    for token in (
+        "-i",
+        "--input",
+        "-o",
+        "--output",
+        "-f",
+        "--format",
+        "-q",
+        "--quality",
+        "--lossless",
+        "--bg",
+        "--force",
+        "--overwrite",
+        "--frames",
+        "--version",
+    ):
+        assert token in out, f"missing {token} in --help"
+
+
+def test_invalid_format_exits_2_and_names_parameter(capsys):
+    assert main(["-i", "x.png", "-o", "out", "-f", "xyz"]) == 2
+    err = capsys.readouterr().err
+    assert "-f/--format" in err  # TC-AC07-02: the message names the parameter
+    assert "invalid choice" in err
+
+
+def test_missing_required_arguments_exit_2(capsys):
+    assert main([]) == 2
+    err = capsys.readouterr().err
+    assert "required" in err.lower()
+    assert "-i/--input" in err
+    assert "-o/--output" in err
+    assert "-f/--format" in err
+
+
+def test_missing_output_argument_exits_2(capsys):
+    assert main(["-i", "x.png", "-f", "png"]) == 2
+    assert "-o/--output" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "101", "abc"])
+def test_quality_out_of_range_exits_2(capsys, value):
+    assert main(["-i", "x.png", "-o", "out", "-f", "png", "--quality", value]) == 2
+    assert "--quality" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["zzzz", "fff", "#12345", "12345g"])
+def test_invalid_bg_colour_exits_2(capsys, value):
+    assert main(["-i", "x.png", "-o", "out", "-f", "png", "--bg", value]) == 2
+    assert "--bg" in capsys.readouterr().err
+
+
+# --- single-file conversion (exit 0) and deferred features (exit 2) ------------
+
+
+def test_png_to_jpg_single_file_success(make_image, tmp_path, capsys):
+    src = make_image("PNG")
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(src), "-o", str(out_dir), "-f", "jpg"]) == 0
+    dst = out_dir / "sample_png.jpg"
+    assert dst.exists()
+    with Image.open(dst) as out:
+        assert out.format == "JPEG"
+    assert "已转换" in capsys.readouterr().out
+
+
+def test_directory_input_deferred_to_m2_exits_2(tmp_path, capsys):
+    in_dir = tmp_path / "batch_in"
+    in_dir.mkdir()
+    assert main(["-i", str(in_dir), "-o", str(tmp_path / "out"), "-f", "png"]) == 2
+    assert "批量功能将于 M2 交付" in capsys.readouterr().err
+
+
+def test_frames_all_deferred_exits_2(make_image, tmp_path, capsys):
+    src = make_image("PNG")
+    argv = ["-i", str(src), "-o", str(tmp_path / "out"), "-f", "png", "--frames", "all"]
+    assert main(argv) == 2
+    assert "暂不支持" in capsys.readouterr().err
+
+
+# --- same-format guard (--force) -----------------------------------------------
+
+
+def test_same_format_without_force_exits_2_with_force_hint(make_image, tmp_path, capsys):
+    src = make_image("PNG")
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(src), "-o", str(out_dir), "-f", "png"]) == 2
+    err = capsys.readouterr().err
+    assert "--force" in err
+    assert not (out_dir / "sample_png.png").exists()
+
+
+def test_same_format_with_force_succeeds(make_image, tmp_path):
+    src = make_image("PNG")
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(src), "-o", str(out_dir), "-f", "png", "--force"]) == 0
+    assert (out_dir / "sample_png.png").exists()
+
+
+def test_jpeg_content_under_png_name_still_requires_force(make_image, tmp_path, capsys):
+    # content detection wins over extension: JPEG bytes named .png need --force
+    src = make_image("JPEG")
+    renamed = src.with_suffix(".png")
+    src.rename(renamed)
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(renamed), "-o", str(out_dir), "-f", "jpg"]) == 2
+    assert "--force" in capsys.readouterr().err
+
+
+# --- file failure paths (exit 3) ------------------------------------------------
+
+
+def test_corrupt_input_exits_3(make_corrupt_image, tmp_path, capsys):
+    src = make_corrupt_image()
+    dst = tmp_path / "out" / "corrupt.png"
+    assert main(["-i", str(src), "-o", str(tmp_path / "out"), "-f", "png"]) == 3
+    err = capsys.readouterr().err
+    assert str(src) in err
+    assert not dst.exists()
+
+
+def test_missing_input_file_exits_3(tmp_path, capsys):
+    src = tmp_path / "ghost.png"
+    assert main(["-i", str(src), "-o", str(tmp_path / "out"), "-f", "png"]) == 3
+    assert "ghost.png" in capsys.readouterr().err
+
+
+# --- option wiring (ConvertOptions reaches the pipeline) ------------------------
+
+
+def test_existing_output_requires_overwrite(make_image, tmp_path, capsys):
+    src = make_image("PNG")
+    out_dir = tmp_path / "out"
+    argv = ["-i", str(src), "-o", str(out_dir), "-f", "jpg"]
+    assert main(argv) == 0
+    assert main(argv) == 2  # same command again: the output file exists now
+    assert "--overwrite" in capsys.readouterr().err
+    assert main([*argv, "--overwrite"]) == 0
+
+
+def test_quality_option_reaches_jpeg_encoder(make_noise_image, tmp_path):
+    src = make_noise_image()
+    dst30 = tmp_path / "q30" / "noise_png.jpg"
+    dst90 = tmp_path / "q90" / "noise_png.jpg"
+    assert main(["-i", str(src), "-o", str(tmp_path / "q30"), "-f", "jpg", "--quality", "30"]) == 0
+    assert main(["-i", str(src), "-o", str(tmp_path / "q90"), "-f", "jpg", "--quality", "90"]) == 0
+    assert dst30.stat().st_size < dst90.stat().st_size
+
+
+@pytest.mark.parametrize("bg", ["FF0000", "#FF0000", "ff0000"])
+def test_bg_option_reaches_flattening(make_transparent_png, tmp_path, bg):
+    src = make_transparent_png()  # right half is transparent
+    out_dir = tmp_path / f"out_{bg.strip('#')}"
+    assert main(["-i", str(src), "-o", str(out_dir), "-f", "jpg", "--bg", bg]) == 0
+    with Image.open(out_dir / "transparent.jpg") as out:
+        r, g, b = out.getpixel((15, 0))  # transparent area -> background colour
+        assert abs(r - 255) <= 10 and g <= 10 and b <= 10
+
+
+def test_lossless_option_reaches_webp_encoder(make_noise_image, tmp_path):
+    src = make_noise_image()
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(src), "-o", str(out_dir), "-f", "webp", "--lossless"]) == 0
+    with Image.open(out_dir / "noise_png.webp") as out:
+        assert out.format == "WEBP"
+        expected = load_image(src).convert("RGB").tobytes()
+        assert out.convert("RGB").tobytes() == expected
