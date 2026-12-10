@@ -134,8 +134,9 @@ def _run_batch_flow(src: Path, out_dir: Path, fmt_spelling: str, opts: ConvertOp
     Failures and skips are printed per file (reasons only), followed by a
     one-line summary.  Exit code: 0 when nothing failed, else 1 -- the
     partial=1 / all-failed=3 distinction is T-011 aggregation (provisional
-    mapping until then).  Pre-existing output files are overwritten silently
-    for now; ``--overwrite`` semantics for batch land with T-010.
+    mapping until then).  Output names are sanitised (ADR-06/NFR-04);
+    existing targets get ``_1``/``_2`` suffixes unless ``--overwrite``
+    resolves them (T-010).
     """
     try:
         report = run_batch(src, out_dir, fmt_spelling, opts)

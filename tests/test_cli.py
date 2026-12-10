@@ -137,6 +137,31 @@ def test_batch_with_corrupt_file_exits_1_provisional(tmp_path, make_corrupt_imag
     assert not (out_dir / "corrupt.jpg").exists()
 
 
+def test_batch_existing_output_without_overwrite_gets_suffix(tmp_path):
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "top.png")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "top.jpg").write_bytes(b"stale bytes that must survive")
+    assert main(["-i", str(in_dir), "-o", str(out_dir), "-f", "jpg"]) == 0
+    assert sorted(p.name for p in out_dir.iterdir()) == ["top.jpg", "top_1.jpg"]
+    assert (out_dir / "top.jpg").read_bytes().startswith(b"stale")  # original untouched
+
+
+def test_batch_overwrite_flag_replaces_existing_outputs(tmp_path):
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "top.png")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "top.jpg").write_bytes(b"stale bytes")
+    assert main(["-i", str(in_dir), "-o", str(out_dir), "-f", "jpg", "--overwrite"]) == 0
+    assert [p.name for p in out_dir.iterdir()] == ["top.jpg"]  # no suffix, direct overwrite
+    with Image.open(out_dir / "top.jpg") as img:
+        assert img.size == (8, 8)  # a real image replaced the stale bytes
+
+
 def test_frames_all_deferred_exits_2(make_image, tmp_path, capsys):
     src = make_image("PNG")
     argv = ["-i", str(src), "-o", str(tmp_path / "out"), "-f", "png", "--frames", "all"]
