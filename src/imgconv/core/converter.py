@@ -57,8 +57,9 @@ class ConvertOptions:
     """Conversion options (ARCHITECTURE.md section 4).
 
     ``recursive``/``force``/``overwrite``/``frames`` are batch/CLI concerns
-    kept here so the CLI layer (T-007) fills a single options object:
-    same-format skipping (``force``) is enforced by the CLI, not by core.
+    kept here so the CLI layer fills a single options object: same-format
+    conversion without ``force`` is rejected by the single-file CLI path
+    (T-007) and skipped per file inside ``run_batch`` (T-009).
     """
 
     quality: int = 85

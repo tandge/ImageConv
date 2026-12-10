@@ -89,7 +89,7 @@ def test_invalid_bg_colour_exits_2(capsys, value):
     assert "--bg" in capsys.readouterr().err
 
 
-# --- single-file conversion (exit 0) and deferred features (exit 2) ------------
+# --- single-file conversion (exit 0) and batch wiring (T-009) ------------------
 
 
 def test_png_to_jpg_single_file_success(make_image, tmp_path, capsys):
@@ -103,11 +103,38 @@ def test_png_to_jpg_single_file_success(make_image, tmp_path, capsys):
     assert "已转换" in capsys.readouterr().out
 
 
-def test_directory_input_deferred_to_m2_exits_2(tmp_path, capsys):
-    in_dir = tmp_path / "batch_in"
+def test_directory_input_runs_batch_exit_0(tmp_path, capsys):
+    in_dir = tmp_path / "in"
+    (in_dir / "nested").mkdir(parents=True)
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "top.png")
+    Image.new("RGB", (8, 8), (4, 5, 6)).save(in_dir / "nested" / "inner.gif")
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(in_dir), "-o", str(out_dir), "-f", "jpg"]) == 0
+    assert (out_dir / "top.jpg").exists()  # structure kept
+    assert (out_dir / "nested" / "inner.jpg").exists()
+    assert "批量完成" in capsys.readouterr().out
+
+
+def test_directory_input_no_recursive_flag(tmp_path):
+    in_dir = tmp_path / "in"
+    (in_dir / "nested").mkdir(parents=True)
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "top.png")
+    Image.new("RGB", (8, 8), (4, 5, 6)).save(in_dir / "nested" / "inner.gif")
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(in_dir), "-o", str(out_dir), "-f", "jpg", "--no-recursive"]) == 0
+    assert (out_dir / "top.jpg").exists()
+    assert not (out_dir / "nested").exists()  # --no-recursive stays top level
+
+
+def test_batch_with_corrupt_file_exits_1_provisional(tmp_path, make_corrupt_image):
+    in_dir = tmp_path / "in"
     in_dir.mkdir()
-    assert main(["-i", str(in_dir), "-o", str(tmp_path / "out"), "-f", "png"]) == 2
-    assert "批量功能将于 M2 交付" in capsys.readouterr().err
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "ok.png")
+    make_corrupt_image(name="in/corrupt.jpg")
+    out_dir = tmp_path / "out"
+    assert main(["-i", str(in_dir), "-o", str(out_dir), "-f", "jpg"]) == 1
+    assert (out_dir / "ok.jpg").exists()  # batch continued past the failure
+    assert not (out_dir / "corrupt.jpg").exists()
 
 
 def test_frames_all_deferred_exits_2(make_image, tmp_path, capsys):

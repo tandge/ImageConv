@@ -200,3 +200,41 @@ def make_icc_image(tmp_path: Path) -> Callable[..., Path]:
         return path
 
     return _make_icc_image
+
+
+@pytest.fixture
+def make_mixed_tree(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating a mixed directory tree (TEST_PLAN section 5, AC-04).
+
+    Layout, all generated at runtime (no binary fixtures committed):
+
+        tree/
+            alpha.png            PNG, top level          -> converts
+            corrupt.jpg          random bytes, .jpg      -> failed (DecodeError)
+            readme.txt           non-image               -> skipped
+            unsupported.ppm      PPM, unsupported format -> skipped
+            sub/
+                beta.jpg         JPEG                    -> converts
+                deep/
+                    gamma.gif    GIF, single frame       -> converts
+                    notes.dat    non-image               -> skipped
+
+    ``root`` overrides the default ``tmp_path/mixed_tree`` location.
+    """
+
+    def _make_mixed_tree(root: Path | None = None) -> Path:
+        base = Path(root) if root is not None else tmp_path / "mixed_tree"
+        (base / "sub" / "deep").mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (16, 16), (12, 34, 56)).save(base / "alpha.png", format="PNG")
+        Image.new("RGB", (16, 16), (200, 100, 50)).save(base / "sub" / "beta.jpg", format="JPEG")
+        Image.new("RGB", (16, 16), (10, 200, 90)).save(
+            base / "sub" / "deep" / "gamma.gif", format="GIF"
+        )
+        Image.new("RGB", (16, 16), (1, 2, 3)).save(base / "unsupported.ppm", format="PPM")
+        rng = random.Random(20261207)
+        (base / "corrupt.jpg").write_bytes(rng.randbytes(256))
+        (base / "readme.txt").write_text("not an image", encoding="utf-8")
+        (base / "sub" / "deep" / "notes.dat").write_bytes(b"\x00\x01\x02")
+        return base
+
+    return _make_mixed_tree

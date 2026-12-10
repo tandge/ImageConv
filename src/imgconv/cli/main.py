@@ -1,15 +1,17 @@
-"""ImageConv command-line entry point (T-007).
+"""ImageConv command-line entry point (T-007 single file, T-009 batch wiring).
 
-Implements the PRD 4.2 argument surface belonging to this task and the
-single-file conversion flow (ARCHITECTURE.md sections 5/6/9):
+Implements the PRD 4.2 argument surface and both flows (ARCHITECTURE.md
+sections 3/5/6/9):
 
 - exit codes: 0 all success, 2 parameter/usage errors, 3 the (single) file
-  failed or the input path is missing; code 1 (partial failure) belongs to
-  the M2 batch aggregation (T-011) and is never produced here;
-- same-format conversion requires ``--force`` (enforced in the CLI layer,
-  not in core, per T-005);
-- directory input (M2 batch, T-009) and ``--frames all`` (P1, T-013) are
-  deferred and rejected with exit code 2;
+  failed or the input path is missing; code 1 is produced provisionally by
+  the batch path when any file failed -- the final partial=1 / all-failed=3
+  aggregation belongs to T-011;
+- single-file: same-format conversion requires ``--force`` (enforced in the
+  CLI layer, per T-005); batch: same-format files are skipped per file
+  unless ``--force`` (decided inside ``run_batch`` via ``opts.force``);
+- directory input runs the batch pipeline (T-009); ``--frames all`` (P1,
+  T-013) is rejected with exit code 2;
 - stdout/stderr are reconfigured to UTF-8 at entry (ARCHITECTURE.md
   section 9, Windows console).
 
@@ -24,15 +26,17 @@ import sys
 from pathlib import Path
 
 from imgconv import __version__
+from imgconv.core.batch import run_batch
 from imgconv.core.converter import ConvertOptions, convert_one
+from imgconv.core.errors import ImageConvError
 from imgconv.core.loader import detect_format
 from imgconv.core.saver import normalize_format
 
 __all__ = ["CLI_FORMATS", "build_parser", "main"]
 
-#: Exit codes (ARCHITECTURE.md section 6).  ``EXIT_PARTIAL_FAILURE`` is part
-#: of the mapping but unreachable in this task: partial-failure aggregation
-#: is batch logic delivered by T-011.
+#: Exit codes (ARCHITECTURE.md section 6).  ``EXIT_PARTIAL_FAILURE`` is
+#: produced provisionally by the batch path (any failed file -> 1); the
+#: partial=1 vs all-failed=3 distinction is T-011's aggregation logic.
 EXIT_SUCCESS = 0
 EXIT_PARTIAL_FAILURE = 1
 EXIT_PARAM_ERROR = 2
@@ -74,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="ImageConv: image format converter (bmp/jpg/png/webp/tiff/gif).",
     )
     parser.add_argument("--version", action="store_true", help="show version and exit")
-    parser.add_argument("-i", "--input", help="输入图片文件路径(必填;目录批量输入将于 M2 支持)")
+    parser.add_argument("-i", "--input", help="输入图片文件或目录(必填;目录走批量模式)")
     parser.add_argument("-o", "--output", help="输出目录(必填;输出文件名为 <源文件名>.<格式>)")
     parser.add_argument(
         "-f", "--format", choices=CLI_FORMATS, help="目标格式(必填): bmp/png/jpg/webp/tiff/gif"
@@ -105,6 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="first",
         help="多帧输入处理:first=仅首帧;all=逐帧导出(P1,暂不支持)",
     )
+    parser.add_argument(
+        "-r",
+        "--recursive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="递归处理子目录(默认开启);--no-recursive 仅处理第一层(批量模式)",
+    )
     return parser
 
 
@@ -117,8 +128,34 @@ def _reconfigure_stdio() -> None:
             pass  # replaced/closed streams (e.g. pytest capture) keep their defaults
 
 
+def _run_batch_flow(src: Path, out_dir: Path, fmt_spelling: str, opts: ConvertOptions) -> int:
+    """Directory input: run the batch pipeline and map its outcome to exit codes.
+
+    Failures and skips are printed per file (reasons only), followed by a
+    one-line summary.  Exit code: 0 when nothing failed, else 1 -- the
+    partial=1 / all-failed=3 distinction is T-011 aggregation (provisional
+    mapping until then).  Pre-existing output files are overwritten silently
+    for now; ``--overwrite`` semantics for batch land with T-010.
+    """
+    try:
+        report = run_batch(src, out_dir, fmt_spelling, opts)
+    except ImageConvError as exc:
+        print(f"错误:{exc}", file=sys.stderr)
+        return EXIT_FILE_FAILED
+    for record in report.records:
+        if record.status == "failed":
+            print(f"错误:{record.reason}", file=sys.stderr)
+        elif record.status == "skipped":
+            print(f"跳过:{record.reason}", file=sys.stdout)
+    print(
+        f"批量完成:成功 {report.success_count} / 失败 {report.failed_count}"
+        f" / 跳过 {report.skipped_count}(共 {report.total} 个文件)"
+    )
+    return EXIT_SUCCESS if report.failed_count == 0 else EXIT_PARTIAL_FAILURE
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point; returns the process exit code (0/2/3 in this task).
+    """CLI entry point; returns the process exit code (0/1/2/3).
 
     ``argparse`` exits (``--help`` success path, usage errors) are translated
     into the return value so tests can call ``main(argv)`` directly
@@ -148,9 +185,17 @@ def main(argv: list[str] | None = None) -> int:
             print("错误:--frames all 暂不支持,该能力按计划在 P1 交付", file=sys.stderr)
             return EXIT_PARAM_ERROR
         src = Path(args.input)
+        opts = ConvertOptions(
+            quality=args.quality,
+            lossless=args.lossless,
+            bg=args.bg,
+            recursive=args.recursive,
+            force=args.force,
+            overwrite=args.overwrite,
+            frames=args.frames,
+        )
         if src.is_dir():
-            print(f"批量功能将于 M2 交付:目录输入 {src} 暂不接受,请传入单个文件", file=sys.stderr)
-            return EXIT_PARAM_ERROR
+            return _run_batch_flow(src, Path(args.output), args.format, opts)
         fmt = normalize_format(args.format)
         detected = detect_format(src)  # content wins over extension; None on failure
         if detected is not None and detected == fmt and not args.force:
@@ -160,13 +205,6 @@ def main(argv: list[str] | None = None) -> int:
         if dst.exists() and not args.overwrite:
             print(f"错误:输出文件 {dst} 已存在;覆盖写入需加 --overwrite", file=sys.stderr)
             return EXIT_PARAM_ERROR
-        opts = ConvertOptions(
-            quality=args.quality,
-            lossless=args.lossless,
-            bg=args.bg,
-            overwrite=args.overwrite,
-            frames=args.frames,
-        )
         record = convert_one(src, dst, fmt, opts)
     except SystemExit as exc:  # argparse: --help success path / usage errors
         code = exc.code
