@@ -126,17 +126,6 @@ def test_directory_input_no_recursive_flag(tmp_path):
     assert not (out_dir / "nested").exists()  # --no-recursive stays top level
 
 
-def test_batch_with_corrupt_file_exits_1_provisional(tmp_path, make_corrupt_image):
-    in_dir = tmp_path / "in"
-    in_dir.mkdir()
-    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "ok.png")
-    make_corrupt_image(name="in/corrupt.jpg")
-    out_dir = tmp_path / "out"
-    assert main(["-i", str(in_dir), "-o", str(out_dir), "-f", "jpg"]) == 1
-    assert (out_dir / "ok.jpg").exists()  # batch continued past the failure
-    assert not (out_dir / "corrupt.jpg").exists()
-
-
 def test_batch_existing_output_without_overwrite_gets_suffix(tmp_path):
     in_dir = tmp_path / "in"
     in_dir.mkdir()

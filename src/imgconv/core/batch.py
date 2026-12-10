@@ -18,7 +18,9 @@
   ADR-06/NFR-04) and existing targets are disambiguated with ``_1``/``_2``
   suffixes unless ``opts.overwrite`` clears the way (:func:`resolve_conflict`).
 
-Single-file errors never abort the batch (NFR-05 error isolation).
+Every per-file failure is isolated inside the loop (ADR-02, T-011): corrupt
+files and unexpected exceptions alike become ``failed`` records and never
+abort the batch (NFR-05).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import re
 from pathlib import Path
 
 from imgconv.core.converter import ConvertOptions, FileRecord, convert_one
-from imgconv.core.errors import FileSystemError
+from imgconv.core.errors import FileSystemError, ImageConvError
 from imgconv.core.loader import detect_format
 from imgconv.core.report import BatchReport
 from imgconv.core.saver import normalize_format
@@ -135,18 +137,68 @@ def build_output_path(src: Path, input_root: Path, output_dir: Path, fmt: str) -
     return dst.with_suffix("." + fmt.lower())
 
 
+def _process_file(
+    src: Path,
+    input_root: Path,
+    output_dir: Path,
+    fmt: str,
+    target: str,
+    opts: ConvertOptions,
+) -> FileRecord:
+    """Run the per-file batch steps for *src* with full error isolation (ADR-02).
+
+    Extension eligibility and the content-based same-format check decide
+    between ``skipped`` and an attempted conversion; any exception escaping
+    those steps or :func:`convert_one` -- ``ImageConvError`` or an entirely
+    unexpected one -- becomes a ``failed`` :class:`FileRecord` so the batch
+    loop is never interrupted (NFR-05).  Only :func:`build_output_path` runs
+    outside the guard: its ``ValueError`` signals a programming error
+    (*src* outside *input_root*), not a per-file failure.
+    """
+    dst = build_output_path(src, input_root, output_dir, fmt)
+    try:
+        if src.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            return FileRecord(
+                src=src,
+                dst=dst,
+                status="skipped",
+                reason=f"not an image or unsupported format: {src.suffix or '(no extension)'}",
+            )
+        detected = detect_format(src)  # content wins over extension
+        if detected is not None and detected == target and not opts.force:
+            return FileRecord(
+                src=src,
+                dst=dst,
+                status="skipped",
+                reason=f"already {target}; re-encoding requires --force",
+            )
+        dst = resolve_conflict(dst, opts.overwrite)
+        return convert_one(src, dst, fmt, opts)
+    except ImageConvError as exc:
+        return FileRecord(src=src, dst=dst, status="failed", reason=str(exc))
+    except Exception as exc:  # ADR-02: unexpected errors are isolated per file too
+        return FileRecord(
+            src=src,
+            dst=dst,
+            status="failed",
+            reason=f"unexpected error while processing {src}: {exc!r}",
+        )
+
+
 def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions) -> BatchReport:
     """Batch-convert every eligible file below *input_path* (ARCHITECTURE section 3).
 
     Per file: extension eligibility -> content-based same-format check ->
     conflict resolution (:func:`resolve_conflict`: ``_1``/``_2`` suffixes, or
-    direct overwrite with ``opts.overwrite``) -> :func:`convert_one`.  The
-    input path must exist (``FileSystemError`` otherwise; for a file input
-    its parent is the structure root).  *fmt* keeps the CLI spelling so
-    output extensions come out as ``.jpg`` (the canonical name is derived
-    only for content comparison).  The returned :class:`BatchReport` carries
-    every ``FileRecord``; exit-code aggregation (partial=1 / all-failed=3) is
-    the CLI's concern (final logic in T-011).
+    direct overwrite with ``opts.overwrite``) -> :func:`convert_one`, each
+    step isolated by :func:`_process_file` (ADR-02/NFR-05: single-file
+    failures never abort the batch).  The input path must exist
+    (``FileSystemError`` otherwise; for a file input its parent is the
+    structure root).  *fmt* keeps the CLI spelling so output extensions come
+    out as ``.jpg`` (the canonical name is derived only for content
+    comparison).  The returned :class:`BatchReport` carries every
+    ``FileRecord``; exit-code aggregation is the CLI layer's concern
+    (:func:`imgconv.cli.main.aggregate_batch_exit_code`, T-011).
     """
     input_path = Path(input_path)
     if not input_path.exists():
@@ -155,28 +207,5 @@ def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions
     target = normalize_format(fmt)  # canonical name, for content comparison only
     report = BatchReport()
     for src in scan_files(input_path, opts.recursive):
-        dst = build_output_path(src, input_root, output_dir, fmt)
-        if src.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            report.records.append(
-                FileRecord(
-                    src=src,
-                    dst=dst,
-                    status="skipped",
-                    reason=f"not an image or unsupported format: {src.suffix or '(no extension)'}",
-                )
-            )
-            continue
-        detected = detect_format(src)  # content wins over extension
-        if detected is not None and detected == target and not opts.force:
-            report.records.append(
-                FileRecord(
-                    src=src,
-                    dst=dst,
-                    status="skipped",
-                    reason=f"already {target}; re-encoding requires --force",
-                )
-            )
-            continue
-        dst = resolve_conflict(dst, opts.overwrite)
-        report.records.append(convert_one(src, dst, fmt, opts))
+        report.records.append(_process_file(src, input_root, output_dir, fmt, target, opts))
     return report

@@ -3,10 +3,10 @@
 Implements the PRD 4.2 argument surface and both flows (ARCHITECTURE.md
 sections 3/5/6/9):
 
-- exit codes: 0 all success, 2 parameter/usage errors, 3 the (single) file
-  failed or the input path is missing; code 1 is produced provisionally by
-  the batch path when any file failed -- the final partial=1 / all-failed=3
-  aggregation belongs to T-011;
+- exit codes (ARCHITECTURE.md section 6): 0 all success or all skipped,
+  2 parameter/usage errors, 3 the (single) file failed, the input path is
+  missing, or every file in the batch failed; the batch codes come from
+  :func:`aggregate_batch_exit_code` (T-011);
 - single-file: same-format conversion requires ``--force`` (enforced in the
   CLI layer, per T-005); batch: same-format files are skipped per file
   unless ``--force`` (decided inside ``run_batch`` via ``opts.force``);
@@ -30,13 +30,15 @@ from imgconv.core.batch import run_batch
 from imgconv.core.converter import ConvertOptions, convert_one
 from imgconv.core.errors import ImageConvError
 from imgconv.core.loader import detect_format
+from imgconv.core.report import BatchReport
 from imgconv.core.saver import normalize_format
 
-__all__ = ["CLI_FORMATS", "build_parser", "main"]
+__all__ = ["CLI_FORMATS", "aggregate_batch_exit_code", "build_parser", "main"]
 
-#: Exit codes (ARCHITECTURE.md section 6).  ``EXIT_PARTIAL_FAILURE`` is
-#: produced provisionally by the batch path (any failed file -> 1); the
-#: partial=1 vs all-failed=3 distinction is T-011's aggregation logic.
+#: Exit codes (ARCHITECTURE.md section 6): 0 all-success/all-skipped,
+#: 1 partial failure, 2 parameter errors, 3 all-failed or fatal (e.g. the
+#: input path does not exist).  Batch runs pick 0/1/3 via
+#: :func:`aggregate_batch_exit_code`.
 EXIT_SUCCESS = 0
 EXIT_PARTIAL_FAILURE = 1
 EXIT_PARAM_ERROR = 2
@@ -128,15 +130,32 @@ def _reconfigure_stdio() -> None:
             pass  # replaced/closed streams (e.g. pytest capture) keep their defaults
 
 
+def aggregate_batch_exit_code(report: BatchReport) -> int:
+    """Map one batch report onto the process exit code (ARCHITECTURE.md section 6).
+
+    Pure function so the aggregation rule is directly testable (T-011):
+    0 when nothing failed (all success, all skipped, or an empty plan),
+    3 when every file failed, 1 for anything in between (partial failure).
+    Fatal conditions outside the report -- the input path not existing --
+    are handled by the caller returning ``EXIT_FILE_FAILED`` directly;
+    parameter errors (exit 2) never reach this function.
+    """
+    if report.failed_count == 0:
+        return EXIT_SUCCESS
+    if report.failed_count == report.total:
+        return EXIT_FILE_FAILED
+    return EXIT_PARTIAL_FAILURE
+
+
 def _run_batch_flow(src: Path, out_dir: Path, fmt_spelling: str, opts: ConvertOptions) -> int:
     """Directory input: run the batch pipeline and map its outcome to exit codes.
 
     Failures and skips are printed per file (reasons only), followed by a
-    one-line summary.  Exit code: 0 when nothing failed, else 1 -- the
-    partial=1 / all-failed=3 distinction is T-011 aggregation (provisional
-    mapping until then).  Output names are sanitised (ADR-06/NFR-04);
-    existing targets get ``_1``/``_2`` suffixes unless ``--overwrite``
-    resolves them (T-010).
+    one-line summary.  The exit code comes from
+    :func:`aggregate_batch_exit_code` (T-011): 0 when nothing failed, 1
+    partial failure, 3 when every file failed.  Output names are sanitised
+    (ADR-06/NFR-04); existing targets get ``_1``/``_2`` suffixes unless
+    ``--overwrite`` resolves them (T-010).
     """
     try:
         report = run_batch(src, out_dir, fmt_spelling, opts)
@@ -152,7 +171,7 @@ def _run_batch_flow(src: Path, out_dir: Path, fmt_spelling: str, opts: ConvertOp
         f"批量完成:成功 {report.success_count} / 失败 {report.failed_count}"
         f" / 跳过 {report.skipped_count}(共 {report.total} 个文件)"
     )
-    return EXIT_SUCCESS if report.failed_count == 0 else EXIT_PARTIAL_FAILURE
+    return aggregate_batch_exit_code(report)
 
 
 def main(argv: list[str] | None = None) -> int:
