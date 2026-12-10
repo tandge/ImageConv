@@ -14,7 +14,12 @@ from PIL import Image
 
 from imgconv.core.errors import EncodeError, FileSystemError, UnsupportedFormatError
 
-__all__ = ["FORMAT_SAVE_PARAMS", "ICC_PASSTHROUGH_FORMATS", "save_image"]
+__all__ = [
+    "FORMAT_SAVE_PARAMS",
+    "ICC_PASSTHROUGH_FORMATS",
+    "normalize_format",
+    "save_image",
+]
 
 #: Supported target formats mapped to their default encoder kwargs
 #: (ARCHITECTURE.md section 4).  TIFF/BMP rely on Pillow's defaults
@@ -37,6 +42,16 @@ ICC_PASSTHROUGH_FORMATS: frozenset[str] = frozenset({"JPEG", "PNG", "TIFF"})
 #: Convenience spellings accepted on top of the canonical Pillow names used as
 #: keys above.
 _FORMAT_ALIASES: dict[str, str] = {"JPG": "JPEG"}
+
+
+def normalize_format(fmt: str) -> str:
+    """Normalise a user-facing format spelling to the canonical Pillow name.
+
+    Case-insensitive; ``"JPG"``/``"jpg"`` (the CLI spelling, PRD 4.2) maps to
+    ``"JPEG"``.  Unknown spellings are returned upper-cased unchanged.
+    """
+    fmt = fmt.upper()
+    return _FORMAT_ALIASES.get(fmt, fmt)
 
 
 def save_image(
@@ -65,8 +80,7 @@ def save_image(
         FileSystemError: The parent directory of *dst* cannot be created.
         EncodeError: Pillow fails to encode or write the image.
     """
-    fmt = fmt.upper()
-    fmt = _FORMAT_ALIASES.get(fmt, fmt)
+    fmt = normalize_format(fmt)
     if fmt == "GIF":
         raise UnsupportedFormatError(dst, "GIF target not wired up yet (由 T-006 接入)")
     if fmt not in FORMAT_SAVE_PARAMS:
