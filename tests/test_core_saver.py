@@ -27,6 +27,7 @@ def test_format_save_params_table_matches_architecture():
         "PNG": {"compress_level": 6},
         "BMP": {},
         "TIFF": {},
+        "GIF": {},  # saved via gifops.save_gif since T-006
     }
     assert ICC_PASSTHROUGH_FORMATS == frozenset({"JPEG", "PNG", "TIFF"})
 
@@ -118,14 +119,14 @@ def test_explicit_icc_param_wins_over_passthrough(make_icc_image, tmp_path):
 # --- error mapping -----------------------------------------------------------
 
 
-def test_gif_target_raises_unsupported_format_error(make_image, tmp_path):
+def test_gif_target_saves_through_gifops(make_image, tmp_path):
+    # since T-006 the GIF branch delegates to gifops.save_gif instead of raising
     img = load_image(make_image("PNG"))
     dst = tmp_path / "out.gif"
-    with pytest.raises(UnsupportedFormatError) as excinfo:
-        save_image(img, dst, "GIF")
-    assert "T-006" in excinfo.value.reason  # task: message notes T-006 wiring
-    assert str(dst) in str(excinfo.value)
-    assert not dst.exists()
+    save_image(img, dst, "GIF")
+    with Image.open(dst) as out:
+        assert out.format == "GIF"
+        assert out.n_frames == 1
 
 
 def test_unknown_target_format_raises_unsupported_format_error(make_image, tmp_path):

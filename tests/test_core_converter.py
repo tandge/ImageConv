@@ -1,8 +1,9 @@
-"""T-005 tests: single-file conversion pipeline (AC-01 non-GIF part).
+"""T-005 tests: single-file conversion pipeline.
 
-Also covers pipeline-level regressions for AC-02 (transparency flattening)
-and AC-05 (EXIF orientation).  All samples come from the conftest.py
-factories generated at runtime; no binary fixtures are committed.
+Covers the full 6x6 core-level format matrix (AC-01 closed loop, incl. GIF
+since T-006), plus pipeline-level regressions for AC-02 (transparency
+flattening) and AC-05 (EXIF orientation).  All samples come from the
+conftest.py factories generated at runtime; no binary fixtures are committed.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from PIL import Image
 from imgconv.core.converter import ConvertOptions, convert_one
 from imgconv.core.loader import load_image
 
-CANONICAL_FORMATS = ("BMP", "JPEG", "PNG", "TIFF", "WEBP")
+CANONICAL_FORMATS = ("BMP", "GIF", "JPEG", "PNG", "TIFF", "WEBP")
 
 
 def _assert_pixel_close(actual: tuple[int, ...], expected: tuple[int, ...], tol: int = 10) -> None:
@@ -39,12 +40,12 @@ def test_convert_options_defaults():
     assert opts.frames == "first"
 
 
-# --- 5 x 5 format matrix (AC-01 non-GIF part) --------------------------------
+# --- 6 x 6 format matrix (AC-01, core-level closed loop incl. GIF) -----------
 
 
 @pytest.mark.parametrize("src_fmt", CANONICAL_FORMATS)
 @pytest.mark.parametrize("dst_fmt", CANONICAL_FORMATS)
-def test_convert_one_25_combinations_succeed(make_image, src_fmt, dst_fmt, tmp_path):
+def test_convert_one_36_combinations_succeed(make_image, src_fmt, dst_fmt, tmp_path):
     src = make_image(src_fmt)
     dst = tmp_path / f"out_{src_fmt}_{dst_fmt}.{dst_fmt.lower()}"
     record = convert_one(src, dst, dst_fmt, ConvertOptions())
@@ -79,13 +80,16 @@ def test_corrupt_file_fails_without_raising(make_corrupt_image, tmp_path):
     assert not dst.exists()
 
 
-def test_gif_target_is_failed_until_t006(make_image, tmp_path):
+def test_gif_target_succeeds_since_t006(make_image, tmp_path):
+    # since T-006 the GIF target quantises and saves instead of failing
     src = make_image("PNG")
     dst = tmp_path / "out.gif"
     record = convert_one(src, dst, "GIF", ConvertOptions())  # must not raise
-    assert record.status == "failed"
-    assert "T-006" in record.reason
-    assert not dst.exists()
+    assert record.status == "success"
+    assert record.out_size == dst.stat().st_size
+    with Image.open(dst) as out:
+        assert out.format == "GIF"
+        assert out.n_frames == 1
 
 
 def test_record_copies_paths_as_given(make_image, tmp_path):

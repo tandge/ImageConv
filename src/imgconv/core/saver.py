@@ -13,6 +13,7 @@ from typing import Any
 from PIL import Image
 
 from imgconv.core.errors import EncodeError, FileSystemError, UnsupportedFormatError
+from imgconv.core.gifops import save_gif
 
 __all__ = [
     "FORMAT_SAVE_PARAMS",
@@ -23,14 +24,16 @@ __all__ = [
 
 #: Supported target formats mapped to their default encoder kwargs
 #: (ARCHITECTURE.md section 4).  TIFF/BMP rely on Pillow's defaults
-#: (uncompressed TIFF, plain BMP).  GIF is absent on purpose: the GIF branch
-#: (P mode + transparency) is wired up by T-006.
+#: (uncompressed TIFF, plain BMP).  GIF saving is delegated to
+#: :func:`imgconv.core.gifops.save_gif` (P mode + transparency; multi-frame
+#: sequences reach it directly from the converter).
 FORMAT_SAVE_PARAMS: dict[str, dict[str, Any]] = {
     "JPEG": {"quality": 85},
     "WEBP": {"quality": 85},
     "PNG": {"compress_level": 6},
     "BMP": {},
     "TIFF": {},
+    "GIF": {},
 }
 
 #: Formats whose encoder accepts an embedded ICC profile.  For these, a
@@ -72,17 +75,16 @@ def save_image(
       supplies ``icc_profile`` explicitly.
     - WEBP: lossless output is requested via ``params={"lossless": True}``;
       the default is lossy encoding driven by ``quality``.
-    - GIF is intentionally not implemented in this task.
+    - GIF: the (single) image is written through
+      :func:`imgconv.core.gifops.save_gif`; quantisation and transparency
+      mapping are the converter's job (T-006).  The ICC profile is dropped.
 
     Raises:
-        UnsupportedFormatError: *fmt* is GIF (pending T-006) or not a known
-            target format.
+        UnsupportedFormatError: *fmt* is not a known target format.
         FileSystemError: The parent directory of *dst* cannot be created.
         EncodeError: Pillow fails to encode or write the image.
     """
     fmt = normalize_format(fmt)
-    if fmt == "GIF":
-        raise UnsupportedFormatError(dst, "GIF target not wired up yet (由 T-006 接入)")
     if fmt not in FORMAT_SAVE_PARAMS:
         raise UnsupportedFormatError(dst, f"unsupported target format: {fmt}")
 
@@ -91,6 +93,10 @@ def save_image(
         dst.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise FileSystemError(dst, f"cannot create output directory: {exc}") from exc
+
+    if fmt == "GIF":
+        save_gif(img, dst)
+        return
 
     kwargs: dict[str, Any] = {**FORMAT_SAVE_PARAMS[fmt], **(params or {})}
     if fmt in ICC_PASSTHROUGH_FORMATS:

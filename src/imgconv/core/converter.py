@@ -2,7 +2,10 @@
 
 ``convert_one`` chains the core building blocks::
 
-    loader.load_image -> preprocess -> saver.save_image
+    loader.load_image -> preprocess (EXIF / colour / alpha) -> saver.save_image
+
+GIF targets additionally go through ``gifops`` (quantisation, transparency,
+frame extraction); GIF-to-GIF re-encodes every frame via ``save_all``.
 
 Any ``ImageConvError`` raised along the way is converted into a ``FileRecord``
 with ``status="failed"``; conversion errors never propagate to the caller
@@ -20,7 +23,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from PIL import Image
+
 from imgconv.core.errors import ImageConvError
+from imgconv.core.gifops import (
+    apply_gif_transparency,
+    extract_first_frame,
+    extract_frames,
+    is_animated,
+    quantize_to_palette,
+    save_gif,
+)
 from imgconv.core.loader import load_image
 from imgconv.core.preprocess import (
     ALPHA_MODES,
@@ -34,7 +47,8 @@ __all__ = ["ConvertOptions", "FileRecord", "FLATTEN_TARGETS", "convert_one"]
 
 #: Target formats that cannot carry an alpha channel; transparency is
 #: flattened onto ``opts.bg`` before saving (ARCHITECTURE.md section 3).
-#: PNG/WEBP/TIFF keep alpha; GIF is handled by the GIF pipeline (T-006).
+#: PNG/WEBP/TIFF keep alpha; GIF maps alpha to a transparency index instead
+#: (see :func:`_to_single_gif_frame`).
 FLATTEN_TARGETS: frozenset[str] = frozenset({"JPEG", "BMP"})
 
 
@@ -94,6 +108,18 @@ def _save_params(fmt: str, opts: ConvertOptions) -> dict[str, Any]:
     return params
 
 
+def _to_single_gif_frame(img: Image.Image) -> Image.Image:
+    """Prepare one frame for a GIF target: quantise + transparency mapping.
+
+    Alpha-bearing images are quantised to 255 colours plus a transparency
+    index (alpha below 128 becomes transparent, TASKS.md T-003); opaque
+    images get the full 256-colour adaptive palette (ADR-03).
+    """
+    if img.mode in ALPHA_MODES:
+        return apply_gif_transparency(img)
+    return quantize_to_palette(img)
+
+
 def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRecord:
     """Convert the single image at *src* to *fmt* and write it to *dst*.
 
@@ -102,8 +128,10 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
 
     - Transparency is flattened onto ``opts.bg`` for alpha-less targets
       (JPEG/BMP); PNG/WEBP/TIFF keep their alpha channel.
-    - A GIF target is recorded as ``failed`` until T-006 wires up the GIF
-      pipeline (the saver raises ``UnsupportedFormatError`` for it).
+    - GIF targets: an animated source contributes its first frame unless the
+      source is a GIF too; colour data is adaptively quantised and alpha is
+      mapped to a transparency index (threshold 128).  GIF -> GIF re-encodes
+      every frame via ``save_all`` (ADR-04/NFR-07, no silent frame loss).
     - Same-format conversions run directly here; ``--force`` enforcement
       belongs to the CLI layer (T-007).
     - *fmt* accepts CLI spellings (``"jpg"``) via the saver's alias map.
@@ -117,11 +145,20 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     fmt = normalize_format(fmt)
     try:
         img = load_image(src)
-        img = apply_exif_orientation(img)
-        img = normalize_color_mode(img)
-        if fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
-            img = flatten_alpha(img, opts.bg)
-        save_image(img, dst, fmt, _save_params(fmt, opts))
+        animated = is_animated(img)  # closed-file safe (re-opens when needed)
+        if fmt == "GIF" and (img.format or "").upper() == "GIF":
+            # GIF -> GIF: faithful re-encode, every frame preserved.
+            save_gif(extract_frames(img), dst, save_all=True)
+        else:
+            if animated:
+                img = extract_first_frame(img)
+            img = apply_exif_orientation(img)
+            img = normalize_color_mode(img)
+            if fmt == "GIF":
+                img = _to_single_gif_frame(img)
+            elif fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
+                img = flatten_alpha(img, opts.bg)
+            save_image(img, dst, fmt, _save_params(fmt, opts))
     except ImageConvError as exc:
         return FileRecord(
             src=src,
