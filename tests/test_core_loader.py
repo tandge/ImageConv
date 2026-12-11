@@ -21,6 +21,10 @@ from imgconv.core.loader import SUPPORTED_FORMATS, detect_format, load_image
 
 SIX_FORMATS = ("BMP", "GIF", "JPEG", "PNG", "TIFF", "WEBP")
 
+# T-019 (ADR-14): HEIF is the Pillow format name for .heic/.heif input;
+# the six legacy decode formats stay untouched.
+SUPPORTED_INPUT_FORMATS = (*SIX_FORMATS, "HEIF")
+
 
 @pytest.mark.parametrize("fmt", SIX_FORMATS)
 def test_detect_format_six_formats(make_image, fmt):
@@ -145,4 +149,4 @@ def test_truncated_supported_file_raises_decode_error(tmp_path):
 
 
 def test_supported_formats_constant():
-    assert set(SUPPORTED_FORMATS) == set(SIX_FORMATS)
+    assert set(SUPPORTED_FORMATS) == set(SUPPORTED_INPUT_FORMATS)
