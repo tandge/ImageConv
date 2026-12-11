@@ -1,0 +1,44 @@
+# ImageConv Release (T-017).
+#
+# ADR-07: 门禁命令的唯一来源是仓库根目录的 ci_local.py(COMMANDS 常量)。
+# 本工作流在发布前运行完整四阶段门禁(默认模式,禁止 --skip-build),
+# 全绿后才构建分发物并创建 GitHub Release。python -m build 与 gh release
+# create 是发布编排步骤(TASKS.md T-017 指派),不是门禁命令,不属于 COMMANDS 表。
+# 仅将 wheel 与 sdist 挂为 Release 附件,不发布 PyPI。
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: release (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install package with dev dependencies
+        run: pip install -e ".[dev]"
+      - name: ci_local full gates (ruff + black + pytest/coverage + build smoke)
+        run: python ci_local.py
+      - name: Build wheel and sdist
+        run: python -m build
+      - name: Create GitHub Release with wheel and sdist assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          flags=""
+          case "$tag" in
+            *-rc*|*-alpha*|*-beta*) flags="--prerelease" ;;
+          esac
+          gh release create "$tag" --title "$tag" --generate-notes $flags \
+            dist/*.whl dist/*.tar.gz
