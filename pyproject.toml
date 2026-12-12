@@ -11,6 +11,8 @@ requires-python = ">=3.10,<3.13"
 dependencies = [
     "Pillow>=10.2,<12.0",
     "pillow-heif>=0.13,<1.0",
+    "svglib>=1.5,<2.0",
+    "reportlab>=4.0,<5.0",
 ]
 
 [project.optional-dependencies]
