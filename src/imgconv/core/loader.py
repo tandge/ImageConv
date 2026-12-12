@@ -8,12 +8,16 @@ from PIL import Image, UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 
 from imgconv.core.errors import DecodeError, FileSystemError, UnsupportedFormatError
+from imgconv.core.svgops import looks_like_svg
 
 __all__ = ["SUPPORTED_FORMATS", "detect_format", "load_image", "register_heif_opener_once"]
 
-#: Pillow format names accepted by ImageConv.  HEIF is the canonical Pillow
-#: format name reported for .heic/.heif files (pillow-heif plugin, ADR-14).
-SUPPORTED_FORMATS: frozenset[str] = frozenset({"BMP", "GIF", "HEIF", "JPEG", "PNG", "TIFF", "WEBP"})
+#: Formats accepted by ImageConv.  All but SVG are Pillow format names: HEIF
+#: is what the pillow-heif plugin reports for .heic/.heif files (ADR-14), and
+#: SVG never reaches Pillow at all -- it is content-sniffed (ADR-15).
+SUPPORTED_FORMATS: frozenset[str] = frozenset(
+    {"BMP", "GIF", "HEIF", "JPEG", "PNG", "SVG", "TIFF", "WEBP"}
+)
 
 #: Registration state of the pillow-heif plugin (ADR-14 idempotence guard).
 _heif_registered = False
@@ -42,9 +46,11 @@ def detect_format(path: Path) -> str | None:
     """Return the real image format of *path*, or ``None``.
 
     The content wins over the file extension: a PNG stored as ``.jpg`` is
-    reported as ``"PNG"``.  The returned value is Pillow's canonical format
-    name (one of :data:`SUPPORTED_FORMATS`).  ``None`` means the content
-    could not be identified or is not one of the supported formats.
+    reported as ``"PNG"``.  The returned value is the canonical format name
+    (one of :data:`SUPPORTED_FORMATS`) -- Pillow's own name for bitmaps, or
+    ``"SVG"`` for content that sniffs as SVG markup (Pillow cannot identify
+    SVG, ADR-15).  ``None`` means the content could not be identified or is
+    not one of the supported formats.
     """
     path = Path(path)
     register_heif_opener_once()  # ADR-14: HEIC/HEIF needs the pillow-heif plugin
@@ -52,7 +58,9 @@ def detect_format(path: Path) -> str | None:
         with Image.open(path) as img:
             fmt = img.format
     except (UnidentifiedImageError, DecompressionBombError, OSError, ValueError):
-        return None
+        # Pillow cannot identify SVG (ADR-15): a content sniff decides, so
+        # SVG markup wins over the file extension just like bitmap formats.
+        return "SVG" if looks_like_svg(path) else None
     if not fmt:
         return None
     fmt = fmt.upper()

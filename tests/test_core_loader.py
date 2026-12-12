@@ -21,9 +21,10 @@ from imgconv.core.loader import SUPPORTED_FORMATS, detect_format, load_image
 
 SIX_FORMATS = ("BMP", "GIF", "JPEG", "PNG", "TIFF", "WEBP")
 
-# T-019 (ADR-14): HEIF is the Pillow format name for .heic/.heif input;
-# the six legacy decode formats stay untouched.
-SUPPORTED_INPUT_FORMATS = (*SIX_FORMATS, "HEIF")
+# T-019 (ADR-14): HEIF is the Pillow format name for .heic/.heif input.
+# T-020 (ADR-15): SVG is content-sniffed, never a Pillow format.  The six
+# legacy decode formats stay untouched.
+SUPPORTED_INPUT_FORMATS = (*SIX_FORMATS, "HEIF", "SVG")
 
 
 @pytest.mark.parametrize("fmt", SIX_FORMATS)

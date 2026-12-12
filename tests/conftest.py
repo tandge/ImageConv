@@ -277,6 +277,52 @@ def make_heic_image(tmp_path: Path) -> Callable[..., Path]:
 
 
 @pytest.fixture
+def make_svg(tmp_path: Path) -> Callable[..., Path]:
+    """Factory writing an SVG sample as inline text (T-020, no binaries).
+
+    The two AC-15 base shapes: declared intrinsic size via root
+    ``width``/``height`` attributes, and undeclared size (``size=None``,
+    optionally with a ``viewBox`` for aspect-ratio rendering).  The left
+    half of the canvas is painted so the right half stays transparent
+    (alpha assertions); ``inner`` replaces the whole document body for
+    security/edge-case tests, ``extra`` appends markup to the default body.
+    """
+    counter = iter(range(1000))
+
+    def _make_svg(
+        size: tuple[int, int] | None = (100, 100),
+        color: str = "#0000FF",
+        viewbox: str | None = None,
+        inner: str | None = None,
+        extra: str = "",
+        name: str | None = None,
+        root_attrs: str = "",
+    ) -> Path:
+        attrs = ""
+        if size is not None:
+            attrs += f' width="{size[0]}" height="{size[1]}"'
+        if viewbox is not None:
+            attrs += f' viewBox="{viewbox}"'
+        attrs += root_attrs
+        if inner is None:
+            if size is not None:
+                body = f'<rect width="{size[0] // 2}" height="{size[1]}" fill="{color}"/>'
+            else:
+                body = '<rect width="30" height="30" fill="#123456"/>'
+            body += extra
+        else:
+            body = inner
+        path = tmp_path / f"{name or f'svg_{next(counter)}'}.svg"
+        path.write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg"{attrs}>{body}</svg>',
+            encoding="utf-8",
+        )
+        return path
+
+    return _make_svg
+
+
+@pytest.fixture
 def make_mixed_tree(tmp_path: Path) -> Callable[..., Path]:
     """Factory creating a mixed directory tree (TEST_PLAN section 5, AC-04).
 

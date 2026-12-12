@@ -78,6 +78,17 @@ def _hex_color(value: str) -> tuple[int, int, int]:
     return (number >> 16, (number >> 8) & 0xFF, number & 0xFF)
 
 
+def _svg_scale(value: str) -> float:
+    """argparse type for ``--svg-scale``: positive float (TASKS.md T-020)."""
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"svg-scale must be a number, got {value!r}") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"svg-scale must be positive, got {number}")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the imgconv argument parser (PRD 4.2 parameter table)."""
     parser = argparse.ArgumentParser(
@@ -120,6 +131,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("first", "all"),
         default="first",
         help="多帧输入处理:first=仅首帧;all=逐帧导出为 <原名>_frameNNN.<ext>",
+    )
+    parser.add_argument(
+        "--svg-scale",
+        type=_svg_scale,
+        default=1.0,
+        metavar="FLOAT",
+        help="SVG 栅格化缩放倍数(仅对 SVG 输入生效),正数,默认 1.0",
     )
     parser.add_argument(
         "-r",
@@ -239,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             overwrite=args.overwrite,
             frames=args.frames,
+            svg_scale=args.svg_scale,
         )
         if src.is_dir():
             return _run_batch_flow(src, Path(args.output), args.format, opts, args.report)
