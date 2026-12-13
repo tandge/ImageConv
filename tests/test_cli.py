@@ -62,6 +62,18 @@ def test_help_documents_every_parameter(capsys):
         assert token in out, f"missing {token} in --help"
 
 
+def test_help_documents_m4_parameter_constraints(capsys):
+    # AC-07 / ARCHITECTURE.md section 6 (v1.6 落位): the M4 parameter
+    # constraints stay visible in --help -- --pdf-merge requires -f pdf
+    # (else exit 2) and --svg-scale only affects SVG input.
+    main(["--help"])
+    out = capsys.readouterr().out
+    assert "仅对 SVG 输入生效" in out  # --svg-scale scope text
+    assert "仅 -f pdf 时有效" in out  # --pdf-merge constraint text
+    for spelling in ("svg", "pdf"):  # the -f enum carries both M4 outputs
+        assert spelling in out
+
+
 def test_invalid_format_exits_2_and_names_parameter(capsys):
     assert main(["-i", "x.png", "-o", "out", "-f", "xyz"]) == 2
     err = capsys.readouterr().err
