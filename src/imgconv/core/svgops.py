@@ -1,25 +1,43 @@
-"""SVG rasterisation input (T-020, ARCHITECTURE.md section 4 / ADR-15).
+"""SVG input rasterisation and SVG output (T-020/T-022, ARCHITECTURE.md section 4).
 
-``rasterize_svg`` turns an SVG file into a PIL RGBA image via svglib +
-reportlab (``renderPM`` with the rlPyCairo backend on an ``ARGB32`` surface
-and a fully transparent background), so alpha survives into PNG/WEBP/TIFF
-targets while the existing flatten/quantise chains handle JPG/BMP/GIF.
+``rasterize_svg`` (T-020, ADR-15) turns an SVG file into a PIL RGBA image
+via svglib + reportlab (``renderPM`` with the rlPyCairo backend on an
+``ARGB32`` surface and a fully transparent background), so alpha survives
+into PNG/WEBP/TIFF targets while the existing flatten/quantise chains handle
+JPG/BMP/GIF.
 
 Sizing (ADR-15): the render size is the intrinsic size (the root
 ``width``/``height`` attributes) times *scale*; without declared intrinsic
 size the render width is 1024 (times *scale*), with the height following the
 ``viewBox`` aspect ratio (square when there is no usable one).
 
+SVG output (T-022, ADR-16): ``save_svg_container`` wraps a bitmap in a
+minimal legal SVG container whose single ``<image>`` element references a
+base64 ``data:`` URI of a losslessly encoded PNG (``compress_level=6``, the
+value documented by the ``FORMAT_SAVE_PARAMS["SVG"]`` row in
+:mod:`imgconv.core.saver`).  The root carries ``width``/``height`` and a
+``viewBox`` equal to the pixel size, so the project's own reader
+(:func:`rasterize_svg`) resolves exactly that size, and the 8-bit alpha of
+alpha-bearing sources survives inside the PNG.  ``passthrough_svg``
+implements the SVG -> SVG ``--force`` contract (NFR-09): the source bytes
+are copied verbatim -- no rasterise-and-repack, no byte rewriting.  The
+NFR-04 scan below guards *rendering* only; a byte copy never interprets the
+document, so passthrough does not re-scan.
+
 Security red line (NFR-04): SVGs containing scripts or external resource
 references -- anything that is not an internal fragment (``#id``) or an
 inline ``data:`` URI -- are rejected before rendering.  svglib itself is
 inert (it never executes scripts or fetches URLs); the explicit scan makes
 the red line deterministic and testable.  Parse/render failures raise
-:class:`DecodeError` (FR-08: callers record the file as ``failed``).
+:class:`DecodeError`; container/passthrough write failures raise
+:class:`FileSystemError` / :class:`EncodeError` (FR-08: callers record the
+file as ``failed``).
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import re
 from pathlib import Path
 
@@ -29,9 +47,16 @@ from reportlab.graphics import renderPM
 from reportlab.lib.colors import Color
 from svglib.svglib import svg2rlg
 
-from imgconv.core.errors import DecodeError, FileSystemError
+from imgconv.core.errors import DecodeError, EncodeError, FileSystemError
+from imgconv.core.preprocess import normalize_color_mode
 
-__all__ = ["DEFAULT_WIDTH", "looks_like_svg", "rasterize_svg"]
+__all__ = [
+    "DEFAULT_WIDTH",
+    "looks_like_svg",
+    "passthrough_svg",
+    "rasterize_svg",
+    "save_svg_container",
+]
 
 #: Render width for SVGs without declared intrinsic size (ADR-15).
 DEFAULT_WIDTH = 1024
@@ -192,3 +217,116 @@ def rasterize_svg(path: Path, scale: float = 1.0) -> Image.Image:
         )
     except Exception as exc:  # render failures (incl. huge canvases) stay FR-08
         raise DecodeError(path, f"cannot rasterise SVG: {exc}") from exc
+
+
+#: Compression level of the PNG embedded in an SVG container (ADR-16).  The
+#: value mirrors the ``FORMAT_SAVE_PARAMS["SVG"]`` row in
+#: :mod:`imgconv.core.saver` (the table cannot be imported here without a
+#: cycle, so the twin values are cross-referenced in both docstrings/tests).
+_EMBEDDED_PNG_COMPRESS_LEVEL = 6
+
+#: Namespace every emitted container declares; plain ``href`` (SVG 2
+#: spelling, accepted by svglib) keeps the document dependency-free.
+_SVG_NS_URI = "http://www.w3.org/2000/svg"
+
+
+def save_svg_container(img: Image.Image, dst: Path) -> Path:
+    """Write *img* as an SVG container embedding a lossless PNG (T-022, ADR-16).
+
+    The container is a minimal, well-formed SVG document::
+
+        <svg xmlns="http://www.w3.org/2000/svg" width="W" height="H"
+             viewBox="0 0 W H">
+            <image x="0" y="0" width="W" height="H" href="data:image/png;base64,..."/>
+        </svg>
+
+    ``W``/``H`` are the pixel dimensions of *img*, emitted both as the root
+    ``width``/``height`` and as the ``viewBox``, so every renderer --
+    including the project's own :func:`rasterize_svg` -- resolves the
+    intrinsic size to exactly those pixels.  The bitmap is PNG-encoded
+    losslessly with :data:`_EMBEDDED_PNG_COMPRESS_LEVEL` and referenced
+    through a plain ``href`` data URI.  Alpha-bearing inputs keep their
+    8-bit alpha inside the PNG (ADR-16); mode handling follows the shared
+    pipeline (:func:`normalize_color_mode`), so palette images with a
+    transparency index become RGBA instead of losing their alpha.  ICC
+    profiles are not carried into the container (SVG is not an ICC
+    passthrough target).
+
+    Args:
+        img: Fully loaded PIL image (any mode).
+        dst: Destination ``.svg`` path; missing parent directories are
+            created.
+
+    Returns:
+        The path written (``dst``).
+
+    Raises:
+        FileSystemError: The parent directory of *dst* cannot be created.
+        EncodeError: The embedded PNG cannot be serialised or *dst* cannot
+            be written.
+    """
+    dst = Path(dst)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise FileSystemError(dst, f"cannot create output directory: {exc}") from exc
+    img = normalize_color_mode(img)
+    width, height = img.size
+    buffer = io.BytesIO()
+    try:
+        # icc_profile=None is explicit: Pillow auto-forwards img.info's
+        # profile on PNG save, but SVG is not an ICC passthrough target
+        # (ICC_PASSTHROUGH_FORMATS), so the container drops it on purpose.
+        img.save(
+            buffer,
+            format="PNG",
+            compress_level=_EMBEDDED_PNG_COMPRESS_LEVEL,
+            icc_profile=None,
+        )
+        uri = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+        document = (
+            f'<svg xmlns="{_SVG_NS_URI}" width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}">'
+            f'<image x="0" y="0" width="{width}" height="{height}" href="{uri}"/>'
+            "</svg>\n"
+        )
+        # newline="\n" keeps the bytes identical across platforms.
+        dst.write_text(document, encoding="utf-8", newline="\n")
+    except (OSError, ValueError) as exc:
+        raise EncodeError(dst, f"failed to write SVG container: {exc}") from exc
+    return dst
+
+
+def passthrough_svg(src: Path, dst: Path) -> Path:
+    """Copy the SVG file at *src* to *dst* byte for byte (T-022, NFR-09).
+
+    The SVG -> SVG ``--force`` contract (ADR-16/NFR-09): only the bytes are
+    copied -- no rasterise-and-repack into a container, no byte rewriting
+    (no re-serialisation, no BOM/newline surgery).  Whether the XML is
+    well-formed is irrelevant to a byte copy, so no parse happens; the NFR-04
+    resource scan guards *rendering* and does not apply here.  The caller
+    (``convert_one``) routes only content-detected SVG here, so bitmaps and
+    unidentifiable garbage never take this path.
+
+    Args:
+        src: Source SVG file.
+        dst: Destination path; missing parent directories are created.
+
+    Returns:
+        The path written (``dst``).
+
+    Raises:
+        FileSystemError: *src* cannot be read or *dst* cannot be written.
+    """
+    src = Path(src)
+    dst = Path(dst)
+    try:
+        payload = src.read_bytes()
+    except OSError as exc:
+        raise FileSystemError(src, f"cannot read file: {exc}") from exc
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(payload)
+    except OSError as exc:
+        raise FileSystemError(dst, f"cannot write file: {exc}") from exc
+    return dst

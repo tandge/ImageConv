@@ -29,6 +29,7 @@ def test_format_save_params_table_matches_architecture():
         "TIFF": {},
         "GIF": {},  # saved via gifops.save_gif since T-006
         "PDF": {"resolution": 72.0},  # written via pdfops.save_pdf since T-021
+        "SVG": {"compress_level": 6},  # PNG embedded in the ADR-16 container (T-022)
     }
     assert ICC_PASSTHROUGH_FORMATS == frozenset({"JPEG", "PNG", "TIFF", "WEBP"})
 

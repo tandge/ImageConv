@@ -15,6 +15,7 @@ from PIL import Image
 from imgconv.core.errors import EncodeError, FileSystemError, UnsupportedFormatError
 from imgconv.core.gifops import save_gif
 from imgconv.core.pdfops import save_pdf
+from imgconv.core.svgops import save_svg_container
 
 __all__ = [
     "FORMAT_SAVE_PARAMS",
@@ -26,11 +27,14 @@ __all__ = [
 #: Supported target formats mapped to their default encoder kwargs
 #: (ARCHITECTURE.md section 4).  TIFF/BMP rely on Pillow's defaults
 #: (uncompressed TIFF, plain BMP).  GIF saving is delegated to
-#: :func:`imgconv.core.gifops.save_gif` and PDF writing to
+#: :func:`imgconv.core.gifops.save_gif`, PDF writing to
 #: :func:`imgconv.core.pdfops.save_pdf` (the ``resolution`` row documents
 #: ADR-17's 72 dpi page size; the value itself lives in pdfops next to the
-#: implementing code, exactly as GIF's kwargs live in gifops).  ICC
-#: passthrough targets are listed in :data:`ICC_PASSTHROUGH_FORMATS`.
+#: implementing code, exactly as GIF's kwargs live in gifops), and SVG
+#: wrapping to :func:`imgconv.core.svgops.save_svg_container` (the row
+#: documents the compress level of the ADR-16 container's embedded lossless
+#: PNG, T-022).  ICC passthrough targets are listed in
+#: :data:`ICC_PASSTHROUGH_FORMATS`.
 FORMAT_SAVE_PARAMS: dict[str, dict[str, Any]] = {
     "JPEG": {"quality": 85},
     "WEBP": {"quality": 85},
@@ -39,6 +43,7 @@ FORMAT_SAVE_PARAMS: dict[str, dict[str, Any]] = {
     "TIFF": {},
     "GIF": {},
     "PDF": {"resolution": 72.0},
+    "SVG": {"compress_level": 6},
 }
 
 #: Formats whose encoder accepts an embedded ICC profile.  For these, a
@@ -86,6 +91,12 @@ def save_image(
     - PDF: the image is written as a single page through
       :func:`imgconv.core.pdfops.save_pdf` (72 dpi, RGB, ADR-17); the ICC
       profile is dropped and ``quality``/``lossless`` do not apply.
+    - SVG: the image is written through
+      :func:`imgconv.core.svgops.save_svg_container` as an ADR-16 container
+      (base64-embedded lossless PNG, ``compress_level=6``).  *params* is not
+      forwarded -- the embedded PNG is always lossless, so ``quality`` /
+      ``lossless`` have no effect (PRD 4.2: accepted and ignored) -- and the
+      ICC profile is dropped.
 
     Raises:
         UnsupportedFormatError: *fmt* is not a known target format.
@@ -107,6 +118,9 @@ def save_image(
         return
     if fmt == "PDF":
         save_pdf(img, dst)
+        return
+    if fmt == "SVG":
+        save_svg_container(img, dst)
         return
 
     kwargs: dict[str, Any] = {**FORMAT_SAVE_PARAMS[fmt], **(params or {})}
