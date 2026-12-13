@@ -57,9 +57,9 @@ EXIT_PARAM_ERROR = 2
 EXIT_FILE_FAILED = 3
 
 #: Target formats accepted on the command line (PRD 4.2, lowercase CLI
-#: spellings; ``jpg`` is normalised to JPEG by the saver).  ``pdf`` output
-#: arrived with T-021 (``svg`` follows in T-022).
-CLI_FORMATS: tuple[str, ...] = ("bmp", "png", "jpg", "webp", "tiff", "gif", "pdf")
+#: spellings; ``jpg`` is normalised to JPEG by the saver, ``svg`` wraps
+#: into an ADR-16 container and ``pdf`` goes through pdfops (T-021)).
+CLI_FORMATS: tuple[str, ...] = ("bmp", "png", "jpg", "webp", "tiff", "gif", "svg", "pdf")
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the imgconv argument parser (PRD 4.2 parameter table)."""
     parser = argparse.ArgumentParser(
         prog="imgconv",
-        description="ImageConv: image format converter (bmp/jpg/png/webp/tiff/gif).",
+        description="ImageConv: image format converter (bmp/jpg/png/webp/tiff/gif/svg/pdf).",
     )
     parser.add_argument("--version", action="store_true", help="show version and exit")
     parser.add_argument("-i", "--input", help="输入图片文件或目录(必填;目录走批量模式)")
@@ -110,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-f",
         "--format",
         choices=CLI_FORMATS,
-        help="目标格式(必填): bmp/png/jpg/webp/tiff/gif/pdf",
+        help="目标格式(必填): bmp/png/jpg/webp/tiff/gif/svg/pdf",
     )
     parser.add_argument(
         "-q",

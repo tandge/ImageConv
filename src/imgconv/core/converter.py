@@ -6,6 +6,9 @@
 
 GIF targets additionally go through ``gifops`` (quantisation, transparency,
 frame extraction); GIF-to-GIF re-encodes every frame via ``save_all``.
+SVG targets (T-022, ADR-16) go through ``svgops`` instead: bitmaps are
+wrapped into a container embedding a lossless PNG, while an SVG source
+takes the byte-level ``--force`` passthrough (NFR-09).
 
 With ``opts.frames == "all"`` (T-013) an animated source -- multi-frame GIF,
 multi-page TIFF -- is instead exported frame by frame as
@@ -50,7 +53,7 @@ from imgconv.core.preprocess import (
     normalize_color_mode,
 )
 from imgconv.core.saver import normalize_format, save_image
-from imgconv.core.svgops import rasterize_svg
+from imgconv.core.svgops import passthrough_svg, rasterize_svg
 
 __all__ = [
     "ConvertOptions",
@@ -266,6 +269,14 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
       over (RGBA, intrinsic size * ``opts.svg_scale``, width 1024 default).
       Non-SVG decode failures keep raising (decode routing shared with
       :func:`iter_pdf_pages` via :func:`decode_image`).
+    - SVG output (T-022, ADR-16): every bitmap input becomes an SVG
+      container embedding a lossless PNG
+      (:func:`imgconv.core.svgops.save_svg_container`); an SVG source with
+      an SVG target takes the byte-level passthrough
+      (:func:`imgconv.core.svgops.passthrough_svg`, NFR-09) instead.
+      ``--force`` gating happens in the CLI/batch layers like every
+      same-format conversion; ``quality``/``lossless``/``bg``/``svg_scale``
+      cannot participate in a byte copy.
     - ``opts.frames == "all"`` (T-013): an animated source (multi-frame GIF,
       multi-page TIFF) is exported frame by frame as ``<stem>_frameNNN.<ext>``
       via :func:`_export_all_frames`; a static source converts normally,
@@ -279,17 +290,25 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     dst = Path(dst)
     fmt = normalize_format(fmt)
     try:
-        img = decode_image(src, opts)  # SVG fallback routed inside (ADR-15)
-        animated = is_animated(img)  # closed-file safe (re-opens when needed)
-        if opts.frames == "all" and animated:
-            return _export_all_frames(img, src, dst, fmt, opts, started)
-        if fmt == "GIF" and (img.format or "").upper() == "GIF":
-            # GIF -> GIF: faithful re-encode, every frame preserved.
-            save_gif(extract_frames(img), dst, save_all=True)
+        if fmt == "SVG" and detect_format(src) == "SVG":
+            # SVG -> SVG (T-022, ADR-16/NFR-09): byte-level passthrough, no
+            # rasterise-and-repack.  Only --force reaches this branch -- the
+            # CLI (T-007) and batch (T-009) same-format guards reject/skip
+            # un-forced attempts first.  A byte copy has no parameters:
+            # svg_scale/quality/lossless/bg cannot participate.
+            passthrough_svg(src, dst)
         else:
-            if animated:
-                img = extract_first_frame(img)
-            _save_single_frame(img, dst, fmt, opts)
+            img = decode_image(src, opts)  # SVG fallback routed inside (ADR-15)
+            animated = is_animated(img)  # closed-file safe (re-opens when needed)
+            if opts.frames == "all" and animated:
+                return _export_all_frames(img, src, dst, fmt, opts, started)
+            if fmt == "GIF" and (img.format or "").upper() == "GIF":
+                # GIF -> GIF: faithful re-encode, every frame preserved.
+                save_gif(extract_frames(img), dst, save_all=True)
+            else:
+                if animated:
+                    img = extract_first_frame(img)
+                _save_single_frame(img, dst, fmt, opts)
     except ImageConvError as exc:
         return FileRecord(
             src=src,
