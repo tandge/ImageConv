@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from imgconv.core.converter import FileRecord
 
@@ -30,9 +31,16 @@ class BatchReport:
     Note: ARCHITECTURE.md section 4 places ``FileRecord`` here as well; it
     has lived in converter.py since T-005 (delivery note) and is imported
     from there until Primary Dev reconciles the docs.
+
+    ``pdf_merge`` (T-021) carries the ``--pdf-merge`` outcome --
+    ``(merged output path, total pages)`` -- so both consumer-facing views
+    can state the merged document's path and page count (PRD FR-12:
+    "报告与控制台汇总注明合并 PDF 的输出路径与总页数"); it is ``None``
+    for every non-merge run.
     """
 
     records: list[FileRecord] = field(default_factory=list)
+    pdf_merge: tuple[Path, int] | None = None
 
     @property
     def total(self) -> int:
@@ -57,12 +65,17 @@ class BatchReport:
         One line per failed record lists file and reason; the conversion
         pipeline embeds the offending path in every failed reason
         (``"<path>: <reason>"``, see ``convert_one``), so AC-06's
-        "失败文件路径与原因" holds by construction.
+        "失败文件路径与原因" holds by construction.  A ``--pdf-merge`` run
+        adds one line stating the merged document's path and page count
+        (PRD FR-12 / ADR-17).
         """
         lines = [
             f"批量完成:成功 {self.success_count} / 失败 {self.failed_count}"
             f" / 跳过 {self.skipped_count}(共 {self.total} 个文件)"
         ]
+        if self.pdf_merge is not None:
+            merged_dst, pages = self.pdf_merge
+            lines.append(f"合并输出:{merged_dst}({pages} 页)")
         for record in self.records:
             if record.status == "failed":
                 lines.append(f"失败:{record.reason}")
@@ -75,12 +88,19 @@ class BatchReport:
         ``ensure_ascii=False`` keeps non-ASCII filenames readable -- callers
         must write the text with ``encoding="utf-8"``.  The counts reuse the
         same properties as :meth:`summary`, so both views stay 同源 (T-012).
+        ``pdf_merge`` states the merged document (path + page count) for a
+        ``--pdf-merge`` run, ``null`` otherwise (PRD FR-12).
         """
         payload = {
             "total": self.total,
             "success_count": self.success_count,
             "failed_count": self.failed_count,
             "skipped_count": self.skipped_count,
+            "pdf_merge": (
+                {"path": str(self.pdf_merge[0]), "pages": self.pdf_merge[1]}
+                if self.pdf_merge is not None
+                else None
+            ),
             "records": [
                 {
                     "src": str(record.src),

@@ -13,6 +13,13 @@ sections 3/5/6/9):
 - directory input runs the batch pipeline (T-009); ``--frames all`` (T-013)
   exports every frame of an animated source (multi-frame GIF / multi-page
   TIFF) as ``<原名>_frameNNN.<ext>``; static images convert normally;
+- ``--pdf-merge`` (T-021, FR-12): with ``-f pdf`` and directory input the
+  batch produces one merged multi-page PDF (pages in filename order, ADR-17)
+  instead of per-file documents; the summary line and ``--report`` state the
+  merged path and page count.  ``--pdf-merge`` with any other format is a
+  parameter error (exit 2); on single-file input it is accepted and behaves
+  as a plain single-page conversion (a merge of one); ``-q``/``--lossless``
+  are accepted and ignored for PDF output (PRD 4.2);
 - ``--report <path>`` (T-012, FR-07) writes the batch JSON report (UTF-8,
   ``ensure_ascii=False``, indent 2); without it only the console summary
   (:meth:`BatchReport.summary`) is printed.  A report write failure is
@@ -50,8 +57,9 @@ EXIT_PARAM_ERROR = 2
 EXIT_FILE_FAILED = 3
 
 #: Target formats accepted on the command line (PRD 4.2, lowercase CLI
-#: spellings; ``jpg`` is normalised to JPEG by the saver).
-CLI_FORMATS: tuple[str, ...] = ("bmp", "png", "jpg", "webp", "tiff", "gif")
+#: spellings; ``jpg`` is normalised to JPEG by the saver).  ``pdf`` output
+#: arrived with T-021 (``svg`` follows in T-022).
+CLI_FORMATS: tuple[str, ...] = ("bmp", "png", "jpg", "webp", "tiff", "gif", "pdf")
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -99,7 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-i", "--input", help="输入图片文件或目录(必填;目录走批量模式)")
     parser.add_argument("-o", "--output", help="输出目录(必填;输出文件名为 <源文件名>.<格式>)")
     parser.add_argument(
-        "-f", "--format", choices=CLI_FORMATS, help="目标格式(必填): bmp/png/jpg/webp/tiff/gif"
+        "-f",
+        "--format",
+        choices=CLI_FORMATS,
+        help="目标格式(必填): bmp/png/jpg/webp/tiff/gif/pdf",
     )
     parser.add_argument(
         "-q",
@@ -138,6 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         metavar="FLOAT",
         help="SVG 栅格化缩放倍数(仅对 SVG 输入生效),正数,默认 1.0",
+    )
+    parser.add_argument(
+        "--pdf-merge",
+        action="store_true",
+        help="将本次任务全部成功图片按文件名排序合并为单个多页 PDF(仅 -f pdf 时有效)",
     )
     parser.add_argument(
         "-r",
@@ -248,6 +264,10 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if missing:
             parser.error("the following arguments are required: " + ", ".join(missing))
+        if args.pdf_merge and args.format != "pdf":
+            # PRD 4.2 parameter constraint (ARCHITECTURE section 6): usage
+            # error, exit 2 -- validated before either flow is dispatched.
+            parser.error("--pdf-merge requires -f pdf")
         src = Path(args.input)
         opts = ConvertOptions(
             quality=args.quality,
@@ -258,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
             overwrite=args.overwrite,
             frames=args.frames,
             svg_scale=args.svg_scale,
+            pdf_merge=args.pdf_merge,
         )
         if src.is_dir():
             return _run_batch_flow(src, Path(args.output), args.format, opts, args.report)
