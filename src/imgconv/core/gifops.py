@@ -34,6 +34,17 @@ __all__ = [
 #: from ``info["transparency"]`` instead of assuming 255.
 TRANSPARENCY_INDEX = 255
 
+#: Pillow reports HEIC/HEIF containers as format ``"HEIF"`` (pillow-heif
+#: plugin, ADR-14).  They are always treated as single-image sources: even a
+#: multi-image container (iPhone Live Photo / burst) decodes to its primary
+#: image only, so ``--frames all`` has no effect on HEIC input.
+_HEIF_FORMATS = frozenset({"HEIF"})
+
+
+def _is_heif_container(img: Image.Image) -> bool:
+    """Return True when *img* was decoded as a HEIC/HEIF container."""
+    return (getattr(img, "format", "") or "").upper() in _HEIF_FORMATS
+
 
 def _acquire(img: Image.Image) -> tuple[Image.Image, bool]:
     """Return ``(handle, owned)`` with an open file for frame navigation.
@@ -63,18 +74,24 @@ def is_animated(img: Image.Image) -> bool:
 
     Safe on images whose backing file has been closed: the file is re-opened
     briefly to count the frames.  In-memory images without frame support are
-    reported as single-frame.
+    reported as single-frame.  HEIC/HEIF sources are pinned to single-frame
+    (ADR-14: decode takes the primary image only, ``--frames`` ineffective)
+    even though Pillow itself reports multi-image containers as animated.
 
     Raises:
         DecodeError: The source file cannot be re-opened.
     """
     if getattr(img, "fp", None) is not None:
+        if _is_heif_container(img):
+            return False  # ADR-14: HEIC decodes to its primary image only
         return bool(getattr(img, "is_animated", False))
     filename = getattr(img, "filename", "")
     if not filename:
         return False
     try:
         with Image.open(filename) as probe:
+            if _is_heif_container(probe):
+                return False  # ADR-14: HEIC decodes to its primary image only
             return bool(getattr(probe, "is_animated", False))
     except (OSError, ValueError) as exc:
         raise DecodeError(filename, f"cannot re-open multi-frame source: {exc}") from exc

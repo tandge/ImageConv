@@ -49,6 +49,8 @@ __all__ = [
 SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".bmp": "BMP",
     ".gif": "GIF",
+    ".heic": "HEIF",
+    ".heif": "HEIF",
     ".jpg": "JPEG",
     ".jpeg": "JPEG",
     ".png": "PNG",

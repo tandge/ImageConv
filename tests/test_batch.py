@@ -322,9 +322,12 @@ def test_resolve_conflict_with_overwrite_returns_target_unchanged(tmp_path):
 
 
 def test_supported_extensions_table():
+    # T-019: .heic/.heif are eligible for conversion (batched as HEIF).
     assert SUPPORTED_EXTENSIONS == {
         ".bmp": "BMP",
         ".gif": "GIF",
+        ".heic": "HEIF",
+        ".heif": "HEIF",
         ".jpg": "JPEG",
         ".jpeg": "JPEG",
         ".png": "PNG",

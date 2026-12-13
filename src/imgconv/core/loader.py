@@ -9,10 +9,33 @@ from PIL.Image import DecompressionBombError
 
 from imgconv.core.errors import DecodeError, FileSystemError, UnsupportedFormatError
 
-__all__ = ["SUPPORTED_FORMATS", "detect_format", "load_image"]
+__all__ = ["SUPPORTED_FORMATS", "detect_format", "load_image", "register_heif_opener_once"]
 
-#: Pillow format names accepted by ImageConv.
-SUPPORTED_FORMATS: frozenset[str] = frozenset({"BMP", "GIF", "JPEG", "PNG", "TIFF", "WEBP"})
+#: Pillow format names accepted by ImageConv.  HEIF is the canonical Pillow
+#: format name reported for .heic/.heif files (pillow-heif plugin, ADR-14).
+SUPPORTED_FORMATS: frozenset[str] = frozenset({"BMP", "GIF", "HEIF", "JPEG", "PNG", "TIFF", "WEBP"})
+
+#: Registration state of the pillow-heif plugin (ADR-14 idempotence guard).
+_heif_registered = False
+
+
+def register_heif_opener_once() -> None:
+    """Register pillow-heif's Pillow plugin exactly once (ADR-14).
+
+    The import is lazy and the registration idempotent: repeated calls are
+    no-ops after the first success.  Without the dependency installed the
+    function returns silently, so HEIC files fail later as :class:`DecodeError`
+    (FR-08: the file becomes ``failed``, the process never crashes at import).
+    """
+    global _heif_registered
+    if _heif_registered:
+        return
+    try:
+        import pillow_heif
+    except ImportError:
+        return
+    pillow_heif.register_heif_opener()
+    _heif_registered = True
 
 
 def detect_format(path: Path) -> str | None:
@@ -24,6 +47,7 @@ def detect_format(path: Path) -> str | None:
     could not be identified or is not one of the supported formats.
     """
     path = Path(path)
+    register_heif_opener_once()  # ADR-14: HEIC/HEIF needs the pillow-heif plugin
     try:
         with Image.open(path) as img:
             fmt = img.format
@@ -50,6 +74,7 @@ def load_image(path: Path) -> Image.Image:
         FileSystemError: The path does not exist or cannot be read.
     """
     path = Path(path)
+    register_heif_opener_once()  # ADR-14: HEIC/HEIF needs the pillow-heif plugin
     try:
         with Image.open(path) as img:
             fmt = (img.format or "").upper()

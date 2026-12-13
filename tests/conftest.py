@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageCms
 
+from imgconv.core.loader import register_heif_opener_once
+
 _FORMAT_EXTENSIONS = {
     "BMP": "bmp",
     "GIF": "gif",
@@ -220,6 +222,58 @@ def make_cmyk_jpg(tmp_path: Path) -> Callable[..., Path]:
         return path
 
     return _make_cmyk_jpg
+
+
+@pytest.fixture
+def make_heic_image(tmp_path: Path) -> Callable[..., Path]:
+    """Factory runtime-encoding a HEIC/HEIF sample via pillow-heif (T-019).
+
+    No binary fixtures are committed: the HEIC file is encoded on the fly
+    from Pillow images.  ``quality=95`` keeps solid-colour regions within a
+    few code values of their input, matching the lossy-tolerance assertions.
+    HEIF encoding is always lossy, so assertions use tolerances.
+
+    Probe-documented pillow-heif 0.22 semantics: passing an EXIF Orientation
+    tag bakes it into the stored pixels and rewrites the tag to ``1``;
+    multi-image containers (``frames > 1``) report ``is_animated=True`` to
+    Pillow but are decoded to their primary image only (ADR-14).
+    """
+    counter = iter(range(1000))
+
+    def _make_heic_image(
+        size: tuple[int, int] = (16, 16),
+        color: tuple[int, int, int] = (12, 34, 56),
+        mode: str = "RGB",
+        frames: int = 1,
+        orientation: int | None = None,
+        icc_profile: bytes | None = None,
+        image: Image.Image | None = None,
+        extension: str = "heic",
+    ) -> Path:
+        register_heif_opener_once()
+        if image is not None:
+            head, extra = image, None
+        elif frames > 1:
+            images = [Image.new("RGB", size, ((idx * 60) % 256, 80, 120)) for idx in range(frames)]
+            head, extra = images[0], images[1:]
+        else:
+            fill = (*color, 255) if mode == "RGBA" else color
+            head, extra = Image.new(mode, size, fill), None
+        kwargs: dict[str, object] = {"quality": 95}
+        if orientation is not None:
+            exif = head.getexif()
+            exif[0x0112] = orientation
+            kwargs["exif"] = exif.tobytes()
+        if icc_profile is not None:
+            kwargs["icc_profile"] = icc_profile
+        path = tmp_path / f"heic_{next(counter)}.{extension}"
+        if extra:
+            head.save(path, format="HEIF", save_all=True, append_images=extra, **kwargs)
+        else:
+            head.save(path, format="HEIF", **kwargs)
+        return path
+
+    return _make_heic_image
 
 
 @pytest.fixture
