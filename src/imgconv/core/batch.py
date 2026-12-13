@@ -54,6 +54,7 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".jpg": "JPEG",
     ".jpeg": "JPEG",
     ".png": "PNG",
+    ".svg": "SVG",
     ".tif": "TIFF",
     ".tiff": "TIFF",
     ".webp": "WEBP",

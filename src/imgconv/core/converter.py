@@ -32,7 +32,7 @@ from typing import Any, Literal
 
 from PIL import Image
 
-from imgconv.core.errors import ImageConvError
+from imgconv.core.errors import DecodeError, ImageConvError
 from imgconv.core.gifops import (
     apply_gif_transparency,
     extract_first_frame,
@@ -41,7 +41,7 @@ from imgconv.core.gifops import (
     quantize_to_palette,
     save_gif,
 )
-from imgconv.core.loader import load_image
+from imgconv.core.loader import detect_format, load_image
 from imgconv.core.preprocess import (
     ALPHA_MODES,
     apply_exif_orientation,
@@ -49,6 +49,7 @@ from imgconv.core.preprocess import (
     normalize_color_mode,
 )
 from imgconv.core.saver import normalize_format, save_image
+from imgconv.core.svgops import rasterize_svg
 
 __all__ = ["ConvertOptions", "FileRecord", "FLATTEN_TARGETS", "convert_one"]
 
@@ -76,6 +77,7 @@ class ConvertOptions:
     force: bool = False
     overwrite: bool = False
     frames: Literal["first", "all"] = "first"
+    svg_scale: float = 1.0
 
 
 @dataclass
@@ -194,6 +196,10 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     - Same-format conversions run directly here; ``--force`` enforcement
       belongs to the CLI layer (T-007).
     - *fmt* accepts CLI spellings (``"jpg"``) via the saver's alias map.
+    - SVG input (T-020, ADR-15): when Pillow cannot decode the source and the
+      content sniffs as SVG, :func:`imgconv.core.svgops.rasterize_svg` takes
+      over (RGBA, intrinsic size * ``opts.svg_scale``, width 1024 default).
+      Non-SVG decode failures keep raising.
     - ``opts.frames == "all"`` (T-013): an animated source (multi-frame GIF,
       multi-page TIFF) is exported frame by frame as ``<stem>_frameNNN.<ext>``
       via :func:`_export_all_frames`; a static source converts normally,
@@ -207,7 +213,17 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     dst = Path(dst)
     fmt = normalize_format(fmt)
     try:
-        img = load_image(src)
+        try:
+            img = load_image(src)
+        except DecodeError:
+            # Pillow cannot identify SVG (ADR-15): sniff before giving up so
+            # SVG markup converts regardless of its extension.  opts.svg_scale
+            # only reaches rasterize_svg -- for every other input it is
+            # accepted and ignored (PRD 4.2).
+            if detect_format(src) == "SVG":
+                img = rasterize_svg(src, scale=opts.svg_scale)
+            else:
+                raise
         animated = is_animated(img)  # closed-file safe (re-opens when needed)
         if opts.frames == "all" and animated:
             return _export_all_frames(img, src, dst, fmt, opts, started)
