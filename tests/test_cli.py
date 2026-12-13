@@ -56,6 +56,7 @@ def test_help_documents_every_parameter(capsys):
         "--report",
         "--frames",
         "--svg-scale",
+        "--pdf-merge",
         "--version",
     ):
         assert token in out, f"missing {token} in --help"

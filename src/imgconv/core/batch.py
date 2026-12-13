@@ -26,11 +26,19 @@ abort the batch (NFR-05).
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
-from imgconv.core.converter import ConvertOptions, FileRecord, convert_one
-from imgconv.core.errors import FileSystemError, ImageConvError
+from imgconv.core.converter import (
+    ConvertOptions,
+    FileRecord,
+    convert_one,
+    decode_image,
+    iter_pdf_pages,
+)
+from imgconv.core.errors import FileSystemError, ImageConvError, ParamError
 from imgconv.core.loader import detect_format
+from imgconv.core.pdfops import merge_pdf
 from imgconv.core.report import BatchReport
 from imgconv.core.saver import normalize_format
 
@@ -188,6 +196,106 @@ def _process_file(
         )
 
 
+def _merge_output_path(input_path: Path, output_dir: Path, opts: ConvertOptions) -> Path:
+    """Merged PDF destination: ``<output_dir>/<input name>.pdf`` (T-021).
+
+    The directory input's name becomes the document name ("photos" ->
+    ``photos.pdf``); a file input keeps the source stem, matching the
+    single-file naming convention.  The stem is sanitised (ADR-06) and an
+    existing target is disambiguated with ``_1``/``_2`` suffixes unless
+    ``opts.overwrite`` clears it (T-010).
+    """
+    stem = input_path.stem if input_path.is_file() else input_path.name
+    dst = Path(output_dir) / (sanitize_filename(stem) + ".pdf")
+    return resolve_conflict(dst, opts.overwrite)
+
+
+def _run_merge(
+    input_path: Path,
+    output_dir: Path,
+    opts: ConvertOptions,
+) -> BatchReport:
+    """``-f pdf --pdf-merge`` flow (T-021, ADR-17 / PRD FR-12, AC-17).
+
+    Two passes keep both error isolation (FR-08) and the NFR-02 memory
+    bound honest:
+
+    1. validation -- every scanned file goes through the same eligibility
+       and same-format gates as the normal flow, then a full decode
+       (``decode_image``) decides ``success`` / ``failed``; no image is
+       kept resident.  Non-eligible files are ``skipped``.
+    2. merge -- the successful sources, in scan order (``scan_files``
+       sorts by path, i.e. filename string order, never directory
+       enumeration order), stream through :func:`iter_pdf_pages` into
+       :func:`merge_pdf` one page at a time.
+
+    Output is a single merged PDF; no per-file PDFs are written.  Success
+    records point at the merged document (``out_size`` = its size after the
+    merge); ``report.pdf_merge`` carries path + page count for the summary
+    and JSON views (PRD FR-12).  An empty successful set leaves the report
+    as-is (no output file, ``pdf_merge`` stays ``None``).  A failure inside
+    :func:`merge_pdf` itself is fatal and propagates: the deliverable did
+    not land (same rule as a failed ``--report`` write, section 6).
+    """
+    report = BatchReport()
+    input_root = input_path if input_path.is_dir() else input_path.parent
+    merged_dst = _merge_output_path(input_path, output_dir, opts)
+    eligible: list[Path] = []  # decode-validated sources, scan order = filename sort
+    for src in scan_files(input_path, opts.recursive):
+        started = time.perf_counter()
+        if src.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            report.records.append(
+                FileRecord(
+                    src=src,
+                    dst=build_output_path(src, input_root, output_dir, "pdf"),
+                    status="skipped",
+                    reason=f"not an image or unsupported format: {src.suffix or '(no extension)'}",
+                )
+            )
+            continue
+        try:  # full decode decides success; the image is dropped right after
+            decode_image(src, opts)
+        except ImageConvError as exc:
+            report.records.append(
+                FileRecord(
+                    src=src,
+                    dst=merged_dst,
+                    status="failed",
+                    reason=str(exc),
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                )
+            )
+            continue
+        eligible.append(src)
+        report.records.append(
+            FileRecord(
+                src=src,
+                dst=merged_dst,
+                status="success",
+                duration_ms=round((time.perf_counter() - started) * 1000),
+            )
+        )
+    if not eligible:
+        return report
+
+    pages = 0
+
+    def counting_pages():
+        nonlocal pages
+        for src in eligible:
+            for page in iter_pdf_pages(src, opts):
+                pages += 1
+                yield page
+
+    merge_pdf(counting_pages(), merged_dst)
+    report.pdf_merge = (merged_dst, pages)
+    merged_size = merged_dst.stat().st_size
+    for record in report.records:
+        if record.status == "success":
+            record.out_size = merged_size
+    return report
+
+
 def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions) -> BatchReport:
     """Batch-convert every eligible file below *input_path* (ARCHITECTURE section 3).
 
@@ -202,12 +310,23 @@ def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions
     comparison).  The returned :class:`BatchReport` carries every
     ``FileRecord``; exit-code aggregation is the CLI layer's concern
     (:func:`imgconv.cli.main.aggregate_batch_exit_code`, T-011).
+
+    With ``opts.pdf_merge`` and a PDF target (T-021) the flow switches to
+    :func:`_run_merge`: one merged multi-page PDF instead of per-file
+    documents, pages in filename order (ADR-17).  ``pdf_merge`` with any
+    other target format raises ``ParamError`` (the CLI rejects it as a
+    usage error, exit 2, before dispatching; the core guard covers direct
+    callers).
     """
     input_path = Path(input_path)
     if not input_path.exists():
         raise FileSystemError(input_path, "input path does not exist")
-    input_root = input_path if input_path.is_dir() else input_path.parent
     target = normalize_format(fmt)  # canonical name, for content comparison only
+    if opts.pdf_merge and target != "PDF":
+        raise ParamError(input_path, "--pdf-merge requires -f pdf")
+    if opts.pdf_merge:
+        return _run_merge(input_path, Path(output_dir), opts)
+    input_root = input_path if input_path.is_dir() else input_path.parent
     report = BatchReport()
     for src in scan_files(input_path, opts.recursive):
         report.records.append(_process_file(src, input_root, output_dir, fmt, target, opts))

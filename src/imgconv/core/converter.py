@@ -26,6 +26,7 @@ Primary Dev reconciles the docs (see T-005 delivery notes).
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -51,13 +52,21 @@ from imgconv.core.preprocess import (
 from imgconv.core.saver import normalize_format, save_image
 from imgconv.core.svgops import rasterize_svg
 
-__all__ = ["ConvertOptions", "FileRecord", "FLATTEN_TARGETS", "convert_one"]
+__all__ = [
+    "ConvertOptions",
+    "FileRecord",
+    "FLATTEN_TARGETS",
+    "convert_one",
+    "decode_image",
+    "iter_pdf_pages",
+]
 
 #: Target formats that cannot carry an alpha channel; transparency is
 #: flattened onto ``opts.bg`` before saving (ARCHITECTURE.md section 3).
 #: PNG/WEBP/TIFF keep alpha; GIF maps alpha to a transparency index instead
-#: (see :func:`_to_single_gif_frame`).
-FLATTEN_TARGETS: frozenset[str] = frozenset({"JPEG", "BMP"})
+#: (see :func:`_to_single_gif_frame`); PDF pages are always RGB (T-021,
+#: ADR-17: PDF cannot carry transparency, PRD FR-03 background compositing).
+FLATTEN_TARGETS: frozenset[str] = frozenset({"JPEG", "BMP", "PDF"})
 
 
 @dataclass
@@ -68,6 +77,8 @@ class ConvertOptions:
     kept here so the CLI layer fills a single options object: same-format
     conversion without ``force`` is rejected by the single-file CLI path
     (T-007) and skipped per file inside ``run_batch`` (T-009).
+    ``pdf_merge`` (T-021) switches the PDF batch flow to one merged
+    multi-page document; it is meaningless for any other target format.
     """
 
     quality: int = 85
@@ -78,6 +89,7 @@ class ConvertOptions:
     overwrite: bool = False
     frames: Literal["first", "all"] = "first"
     svg_scale: float = 1.0
+    pdf_merge: bool = False
 
 
 @dataclass
@@ -116,6 +128,58 @@ def _save_params(fmt: str, opts: ConvertOptions) -> dict[str, Any]:
         else:
             params["quality"] = opts.quality
     return params
+
+
+def decode_image(src: Path, opts: ConvertOptions) -> Image.Image:
+    """Decode *src*, routing SVG markup to :func:`rasterize_svg` (ADR-15).
+
+    The single decode entry shared by ``convert_one`` and
+    :func:`iter_pdf_pages` so both flows see identical behaviour: Pillow
+    first; a ``DecodeError`` is re-checked against the content sniff and
+    rasterised as SVG (``opts.svg_scale``) when the file sniffs as SVG,
+    otherwise the error propagates.  ``opts.svg_scale`` therefore only ever
+    reaches SVG input (PRD 4.2: accepted and ignored otherwise).
+    """
+    try:
+        return load_image(src)
+    except DecodeError:
+        if detect_format(src) == "SVG":
+            return rasterize_svg(src, scale=opts.svg_scale)
+        raise
+
+
+def _prepare_rgb_page(img: Image.Image, opts: ConvertOptions) -> Image.Image:
+    """EXIF orientation -> colour normalisation -> flatten onto ``opts.bg``.
+
+    The exact chain ``_save_single_frame`` runs for the flatten targets
+    (JPEG/BMP/PDF); factored out so ``--pdf-merge`` pages and individually
+    saved PDF pages are prepared identically (T-021).
+    """
+    img = apply_exif_orientation(img)
+    img = normalize_color_mode(img)
+    if img.mode in ALPHA_MODES:
+        img = flatten_alpha(img, opts.bg)
+    return img
+
+
+def iter_pdf_pages(src: Path, opts: ConvertOptions) -> Iterator[Image.Image]:
+    """Decode *src* and yield its PDF pages as prepared RGB images (T-021).
+
+    One page per image; an animated source contributes its first frame
+    unless ``opts.frames == "all"``, in which case every frame becomes a
+    page in frame order (ARCHITECTURE.md section 3).  Decoding is lazy
+    (the generator body runs on first ``next``), which lets the
+    ``--pdf-merge`` flow validate a batch without keeping images resident
+    and re-decode page by page during the merge (NFR-02).
+    """
+    img = decode_image(src, opts)
+    if opts.frames == "all" and is_animated(img):
+        for frame in extract_frames(img):
+            yield _prepare_rgb_page(frame, opts)
+        return
+    if is_animated(img):
+        img = extract_first_frame(img)
+    yield _prepare_rgb_page(img, opts)
 
 
 def _to_single_gif_frame(img: Image.Image) -> Image.Image:
@@ -188,7 +252,8 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     colour normalisation -> alpha handling -> parameter-table save.
 
     - Transparency is flattened onto ``opts.bg`` for alpha-less targets
-      (JPEG/BMP); PNG/WEBP/TIFF keep their alpha channel.
+      (JPEG/BMP/PDF); PNG/WEBP/TIFF keep their alpha channel.  PDF pages are
+      single-page RGB documents (T-021, ADR-17).
     - GIF targets: an animated source contributes its first frame unless the
       source is a GIF too; colour data is adaptively quantised and alpha is
       mapped to a transparency index (threshold 128).  GIF -> GIF re-encodes
@@ -199,7 +264,8 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     - SVG input (T-020, ADR-15): when Pillow cannot decode the source and the
       content sniffs as SVG, :func:`imgconv.core.svgops.rasterize_svg` takes
       over (RGBA, intrinsic size * ``opts.svg_scale``, width 1024 default).
-      Non-SVG decode failures keep raising.
+      Non-SVG decode failures keep raising (decode routing shared with
+      :func:`iter_pdf_pages` via :func:`decode_image`).
     - ``opts.frames == "all"`` (T-013): an animated source (multi-frame GIF,
       multi-page TIFF) is exported frame by frame as ``<stem>_frameNNN.<ext>``
       via :func:`_export_all_frames`; a static source converts normally,
@@ -213,17 +279,7 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     dst = Path(dst)
     fmt = normalize_format(fmt)
     try:
-        try:
-            img = load_image(src)
-        except DecodeError:
-            # Pillow cannot identify SVG (ADR-15): sniff before giving up so
-            # SVG markup converts regardless of its extension.  opts.svg_scale
-            # only reaches rasterize_svg -- for every other input it is
-            # accepted and ignored (PRD 4.2).
-            if detect_format(src) == "SVG":
-                img = rasterize_svg(src, scale=opts.svg_scale)
-            else:
-                raise
+        img = decode_image(src, opts)  # SVG fallback routed inside (ADR-15)
         animated = is_animated(img)  # closed-file safe (re-opens when needed)
         if opts.frames == "all" and animated:
             return _export_all_frames(img, src, dst, fmt, opts, started)
