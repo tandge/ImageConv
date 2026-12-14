@@ -105,6 +105,24 @@ def _output_pixels(dst: Path, target: str) -> tuple[int, int]:
         return out.size
 
 
+#: Pillow's PDF driver stamps ``/CreationDate`` + ``/ModDate`` from
+#: ``time.gmtime()`` (second granularity).  Two saves inside one test can
+#: straddle a second boundary, so the PDF oracle comparison strips the
+#: writer's own wall-clock fields and stays byte-strict everywhere else.
+_PDF_DATE_ENTRIES = re.compile(rb"/(?:CreationDate|ModDate)\s*\(D:[^)]*\)\s*")
+
+
+def _strip_pdf_dates(data: bytes) -> bytes:
+    """Remove the PDF writer's own wall-clock fields (nothing else)."""
+    return _PDF_DATE_ENTRIES.sub(b"", data)
+
+
+def _zero_regression_bytes(path: Path, target: str) -> bytes:
+    """Output bytes for the oracle comparison, minus writer wall-clock noise."""
+    data = path.read_bytes()
+    return _strip_pdf_dates(data) if target == "pdf" else data
+
+
 # --- the zero-regression oracle: the v1.1.0 chain, rebuilt -----------------------
 
 
@@ -175,7 +193,27 @@ def test_full_matrix_zero_regression_bytes(
     assert record.src_dpi_default is None  # no --dpi -> no fallback marker
     baseline_dst = tmp_path / "b" / f"out.{target}"
     _baseline_convert(src, baseline_dst, target)
-    assert (tmp_path / "m" / f"out.{target}").read_bytes() == baseline_dst.read_bytes()
+    assert _zero_regression_bytes(tmp_path / "m" / f"out.{target}", target) == (
+        _zero_regression_bytes(baseline_dst, target)
+    )
+
+
+def test_pdf_date_normalization_neutralizes_writer_clock():
+    # The one flake source in the byte oracle (observed on CI): Pillow
+    # writes /CreationDate + /ModDate from time.gmtime(), so two saves
+    # straddling a second boundary differ ONLY there.  Stripping those
+    # entries makes the pair equal while leaving every other byte intact.
+    first = (
+        b"%PDF-1.4\n/CreationDate (D:20261214070516+00'00')\n"
+        b"/ModDate (D:20261214070516+00'00')\n/Count 1\n%%EOF"
+    )
+    second = (
+        b"%PDF-1.4\n/CreationDate (D:20261214070517+00'00')\n"
+        b"/ModDate (D:20261214070517+00'00')\n/Count 1\n%%EOF"
+    )
+    assert first != second  # wall-clock seconds apart
+    assert _strip_pdf_dates(first) == _strip_pdf_dates(second)
+    assert _strip_pdf_dates(b"/Count 2\n%%EOF") == b"/Count 2\n%%EOF"  # untouched
 
 
 # --- family 2: sampled orthogonality grid ------------------------------------------
