@@ -5,6 +5,11 @@
 # 全绿后才构建分发物并创建 GitHub Release。python -m build 与 gh release
 # create 是发布编排步骤(TASKS.md T-017 指派),不是门禁命令,不属于 COMMANDS 表。
 # 仅将 wheel 与 sdist 挂为 Release 附件,不发布 PyPI。
+#
+# T-020 后补:svglib 的传递依赖 pycairo 在 Linux 无预编译轮子,需要
+# pkg-config + libcairo2-dev 才能从 sdist 编译。ci.yml 在 T-020 已补同
+# 步骤,本工作流当时遗漏——v1.1.0 tag 首次触发即暴露(安装阶段失败),
+# 现对齐 ci.yml 的环境准备(非门禁命令,不违反 ADR-07)。
 
 name: Release
 
@@ -25,6 +30,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install Linux system deps (cairo headers for pycairo sdist)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
       - name: Install package with dev dependencies
         run: pip install -e ".[dev]"
       - name: ci_local full gates (ruff + black + pytest/coverage + build smoke)
