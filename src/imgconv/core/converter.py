@@ -18,6 +18,17 @@ with graceful degradation, alpha-preserving geometry and per-file
 (v1.9 section 3 step 5) so geometric corrections operate on the alpha
 channel instead of a pre-flattened image.
 
+T-025 (FR-14, ADR-18) appends the DPI step: with ``--dpi`` the source DPI
+is resolved once per file (``dpiops.resolve_src_dpi``: ``--src-dpi`` >
+metadata > platform fallback, fallback recorded in
+``FileRecord.src_dpi_default``), and :func:`dpiops.resample_to_dpi` runs
+as the *last* interpolation -- after the transparency strategy, before
+GIF quantisation (section 3 step 6; the palette is derived from the final
+pixels).  Target DPI metadata rides the save params (PNG/JPEG/WEBP/TIFF),
+``resolution`` (PDF) or the embedded PNG (SVG).  ``--dpi`` also lifts the
+same-format default skip (ADR-11 v1.5 exception, AC-23): the batch/CLI
+guards treat it as an output-parameter difference.
+
 With ``opts.frames == "all"`` (T-013) an animated source -- multi-frame GIF,
 multi-page TIFF -- is instead exported frame by frame as
 ``<dst stem>_frame001.<ext>`` (3-digit counter from 001); frames come from
@@ -44,6 +55,7 @@ from typing import Any, Literal
 
 from PIL import Image
 
+from imgconv.core.dpiops import resample_to_dpi, resolve_src_dpi
 from imgconv.core.errors import DecodeError, ImageConvError
 from imgconv.core.gifops import (
     apply_gif_transparency,
@@ -94,7 +106,10 @@ class ConvertOptions:
     The eight FR-15 scan switches (T-024, v1.9) feed the scanops pipeline;
     ``orient`` keeps the CLI spelling (``"auto"/"90"/"180"/"270"``) and
     ``brightness``/``contrast`` keep ``"auto"`` or a manual ``-100..100``
-    integer exactly as the parser validated them.
+    integer exactly as the parser validated them.  ``dpi``/``src_dpi``
+    (T-025, v1.9) are the FR-14 target/source DPI: positive integers in
+    1..2400 as the CLI validated them; ``dpi`` is ``None`` (no DPI step)
+    unless explicitly set, and ``src_dpi`` overrides the source's metadata.
     """
 
     quality: int = 85
@@ -106,6 +121,8 @@ class ConvertOptions:
     frames: Literal["first", "all"] = "first"
     svg_scale: float = 1.0
     pdf_merge: bool = False
+    dpi: int | None = None
+    src_dpi: int | None = None
     perspective: bool = False
     orient: str | None = None
     deskew: bool = False
@@ -125,6 +142,10 @@ class FileRecord:
     ``steps`` (T-024, FR-15) carries the scan-pipeline step records when
     any FR-15 switch is enabled (``None`` otherwise); with
     ``--frames all`` it describes frame 001, the record's ``dst``.
+    ``src_dpi_default`` (T-025, FR-14) holds the platform fallback DPI when
+    ``--dpi`` ran and the source's DPI came from the fallback instead of
+    metadata or ``--src-dpi`` -- the report states the assumed value
+    instead of silently baking it in (ADR-18; ``None`` otherwise).
     """
 
     src: Path
@@ -134,10 +155,20 @@ class FileRecord:
     duration_ms: int = 0
     out_size: int = 0
     steps: list[ScanStep] | None = None
+    src_dpi_default: int | None = None
 
 
 def _elapsed_ms(started: float) -> int:
     return round((time.perf_counter() - started) * 1000)
+
+
+#: Formats whose encoder writes DPI metadata from the save params (T-025,
+#: ARCHITECTURE v1.9 "DPI 元数据写入"): PNG (``pHYs``), JPEG (JFIF density),
+#: TIFF (``XResolution``/``YResolution``); WEBP is passed the pair too (the
+#: container has no standard DPI field -- Pillow accepts and ignores it,
+#: T-025 delivery note).  BMP/GIF have no DPI field: the pair is never added
+#: for them, the pixel resample alone happens (AC-22).
+_DPI_METADATA_TARGETS = frozenset({"JPEG", "PNG", "TIFF", "WEBP"})
 
 
 def _save_params(fmt: str, opts: ConvertOptions) -> dict[str, Any]:
@@ -146,6 +177,10 @@ def _save_params(fmt: str, opts: ConvertOptions) -> dict[str, Any]:
     ``quality`` applies to the lossy encoders (JPEG/WEBP); ``lossless``
     switches WEBP to lossless output (PRD 4.2: the two are mutually
     exclusive).  PNG/TIFF/BMP are lossless formats and take no quality.
+    With ``--dpi`` (T-025, FR-14) the target DPI rides the save params:
+    a ``dpi`` pair for the metadata-capable formats, ``resolution`` for
+    PDF (page physical size = pixels / dpi) and ``dpi`` for SVG (carried
+    by the embedded PNG, ADR-18).
     """
     params: dict[str, Any] = {}
     if fmt == "JPEG":
@@ -155,6 +190,13 @@ def _save_params(fmt: str, opts: ConvertOptions) -> dict[str, Any]:
             params["lossless"] = True
         else:
             params["quality"] = opts.quality
+    if opts.dpi is not None:
+        if fmt in _DPI_METADATA_TARGETS:
+            params["dpi"] = (opts.dpi, opts.dpi)
+        elif fmt == "PDF":
+            params["resolution"] = float(opts.dpi)
+        elif fmt == "SVG":
+            params["dpi"] = int(opts.dpi)
     return params
 
 
@@ -200,15 +242,24 @@ def _iter_prepared_pages(
     unless ``opts.frames == "all"``, in which case every frame becomes a
     page in frame order.  Decoding is lazy so the ``--pdf-merge`` flow
     validates without images resident and re-decodes page by page (NFR-02).
+    With ``--dpi`` (T-025) each page is resampled to the target DPI after
+    the transparency strategy (section 3 step 6, pixels / target-DPI page
+    physical size in the merged document, ADR-18); the source DPI is
+    resolved once per source file.
     """
     img = decode_image(src, opts)
+    src_dpi = resolve_src_dpi(img, opts.src_dpi)[0] if opts.dpi is not None else None
+
+    def _finish(page: Image.Image, steps: list[ScanStep]) -> tuple[Image.Image, list[ScanStep]]:
+        return _apply_dpi_step(page, opts, src_dpi), steps
+
     if opts.frames == "all" and is_animated(img):
         for frame in extract_frames(img):
-            yield _prepare_rgb_page(frame, opts)
+            yield _finish(*_prepare_rgb_page(frame, opts))
         return
     if is_animated(img):
         img = extract_first_frame(img)
-    yield _prepare_rgb_page(img, opts)
+    yield _finish(*_prepare_rgb_page(img, opts))
 
 
 def iter_pdf_pages(src: Path, opts: ConvertOptions) -> Iterator[Image.Image]:
@@ -235,26 +286,49 @@ def _to_single_gif_frame(img: Image.Image) -> Image.Image:
     return quantize_to_palette(img)
 
 
+def _apply_dpi_step(img: Image.Image, opts: ConvertOptions, src_dpi: int | None) -> Image.Image:
+    """Section 3 step 6 (T-025, ADR-18): resample to the target DPI.
+
+    A no-op pass-through when ``--dpi`` is not set.  *src_dpi* is the
+    caller's pre-resolved source DPI (:func:`resolve_src_dpi`); a ``None``
+    value falls back to resolving it from *img* so direct callers cannot
+    accidentally skip the step.
+    """
+    if opts.dpi is None:
+        return img
+    if src_dpi is None:
+        src_dpi = resolve_src_dpi(img, opts.src_dpi)[0]
+    return resample_to_dpi(img, src_dpi, opts.dpi)
+
+
 def _save_single_frame(
-    img: Image.Image, dst: Path, fmt: str, opts: ConvertOptions
+    img: Image.Image, dst: Path, fmt: str, opts: ConvertOptions, src_dpi: int | None = None
 ) -> list[ScanStep] | None:
     """Run the shared single-frame pipeline for one image (T-013 refactor).
 
     EXIF orientation -> colour normalisation -> scan pipeline (T-024,
-    section 3 step 4: geometry keeps alpha) -> GIF quantisation/transparency
-    or alpha flattening (step 5, the transparency strategy now runs *after*
-    the scan pipeline, FR-15) -> parameter-table save.  Used by the classic
+    section 3 step 4: geometry keeps alpha) -> transparency strategy (step
+    5: flatten for JPEG/BMP/PDF, kept alpha otherwise) -> DPI resample
+    (step 6, T-025: the last interpolation) -> GIF quantisation / save.
+    For a GIF target the DPI step runs *before* the colour strategy: the
+    alpha binarisation and the palette derivation both see the final
+    pixels (``基于最终像素派生调色板``, ADR-18).  Used by the classic
     first-frame path and by every exported frame of ``--frames all``, so
-    both modes share exactly one preprocessing chain.  Returns the scan
-    step records (``None`` when no FR-15 switch is enabled).
+    both modes share exactly one preprocessing chain.  *src_dpi* is the
+    caller's pre-resolved source DPI (``--frames all`` frames share the
+    source file's value).  Returns the scan step records (``None`` when
+    no FR-15 switch is enabled).
     """
     img = apply_exif_orientation(img)
     img = normalize_color_mode(img)
     img, steps = apply_scan_pipeline(img, opts)
     if fmt == "GIF":
+        img = _apply_dpi_step(img, opts, src_dpi)
         img = _to_single_gif_frame(img)
-    elif fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
-        img = flatten_alpha(img, opts.bg)
+    else:
+        if fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
+            img = flatten_alpha(img, opts.bg)
+        img = _apply_dpi_step(img, opts, src_dpi)
     save_image(img, dst, fmt, _save_params(fmt, opts))
     return steps or None
 
@@ -266,6 +340,7 @@ def _export_all_frames(
     fmt: str,
     opts: ConvertOptions,
     started: float,
+    src_dpi: int | None = None,
 ) -> FileRecord:
     """Export every frame of an animated source as ``<stem>_frameNNN.<ext>`` (T-013).
 
@@ -277,7 +352,9 @@ def _export_all_frames(
     T-010 carries over to the whole frame group.  The record's ``dst`` points
     at frame 001 and ``out_size`` sums every written frame.  The FR-15 scan
     pipeline (T-024) runs per frame (``--frames all`` 逐帧); ``steps``
-    describes frame 001, matching the record's ``dst``.
+    describes frame 001, matching the record's ``dst``.  The DPI step
+    (T-025) also applies per frame, every frame sharing the source file's
+    resolved *src_dpi*.
     """
     frames = extract_frames(img)
     first_dst = dst.with_name(f"{dst.stem}_frame001{dst.suffix}")
@@ -285,7 +362,7 @@ def _export_all_frames(
     first_steps: list[ScanStep] | None = None
     for index, frame in enumerate(frames, start=1):
         frame_dst = dst.with_name(f"{dst.stem}_frame{index:03d}{dst.suffix}")
-        steps = _save_single_frame(frame, frame_dst, fmt, opts)
+        steps = _save_single_frame(frame, frame_dst, fmt, opts, src_dpi)
         if index == 1:
             first_steps = steps
         total_size += frame_dst.stat().st_size
@@ -305,7 +382,8 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     Pipeline (ARCHITECTURE.md section 3): safe decode -> EXIF orientation ->
     colour normalisation -> scan pipeline (T-024, FR-15; geometry keeps
     alpha) -> transparency strategy per target (step 5, after the scan
-    pipeline) -> parameter-table save.
+    pipeline) -> DPI resample (step 6, T-025, FR-14: last interpolation,
+    ``--dpi`` only) -> parameter-table save.
 
     - Transparency is flattened onto ``opts.bg`` for alpha-less targets
       (JPEG/BMP/PDF); PNG/WEBP/TIFF keep their alpha channel.  PDF pages are
@@ -314,8 +392,19 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
       source is a GIF too; colour data is adaptively quantised and alpha is
       mapped to a transparency index (threshold 128).  GIF -> GIF re-encodes
       every frame via ``save_all`` (ADR-04/NFR-07, no silent frame loss).
+    - ``--dpi`` (T-025, FR-14): the source DPI is resolved once per file
+      (:func:`resolve_src_dpi` -- ``--src-dpi`` > metadata > platform
+      fallback) and :func:`resample_to_dpi` runs as the final step before
+      quantisation/save; target DPI metadata rides the save params
+      (PNG/JPEG/WEBP/TIFF), the PDF ``resolution`` or the SVG container's
+      embedded PNG.  A fallback source is reported through
+      ``FileRecord.src_dpi_default`` (never silent, ADR-18).  With
+      ``--frames all`` every frame resamples (same source DPI); SVG input
+      counts as metadata-less.
     - Same-format conversions run directly here; ``--force`` enforcement
-      belongs to the CLI layer (T-007).
+      belongs to the CLI layer (T-007) -- except that ``--dpi`` lifts the
+      same-format skip entirely (ADR-11 v1.5 exception, AC-23: the batch and
+      CLI guards decide, not this function).
     - *fmt* accepts CLI spellings (``"jpg"``) via the saver's alias map.
     - SVG input (T-020, ADR-15): when Pillow cannot decode the source and the
       content sniffs as SVG, :func:`imgconv.core.svgops.rasterize_svg` takes
@@ -329,7 +418,8 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
       (:func:`imgconv.core.svgops.passthrough_svg`, NFR-09) instead.
       ``--force`` gating happens in the CLI/batch layers like every
       same-format conversion; ``quality``/``lossless``/``bg``/``svg_scale``
-      cannot participate in a byte copy.
+      cannot participate in a byte copy -- and neither can ``--dpi``
+      (accepted and ignored there, like the FR-15 switches).
     - ``opts.frames == "all"`` (T-013): an animated source (multi-frame GIF,
       multi-page TIFF) is exported frame by frame as ``<stem>_frameNNN.<ext>``
       via :func:`_export_all_frames`; a static source converts normally,
@@ -343,35 +433,55 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     dst = Path(dst)
     fmt = normalize_format(fmt)
     steps: list[ScanStep] | None = None
+    src_dpi: int | None = None
+    src_dpi_default: int | None = None
     try:
         if fmt == "SVG" and detect_format(src) == "SVG":
             # SVG -> SVG (T-022, ADR-16/NFR-09): byte-level passthrough, no
             # rasterise-and-repack.  Only --force reaches this branch -- the
             # CLI (T-007) and batch (T-009) same-format guards reject/skip
-            # un-forced attempts first.  A byte copy has no parameters:
-            # svg_scale/quality/lossless/bg/scan switches cannot participate
-            # (FR-15 accepts and ignores them here, like -q).
+            # un-forced attempts first (v1.9: --dpi lifts the skip, but the
+            # byte copy cannot resample; a DPI-motivated SVG->SVG rerun
+            # needs no --force and lands here as a faithful byte copy).
+            # A byte copy has no parameters: svg_scale/quality/lossless/bg/
+            # scan switches/--dpi cannot participate (accepted and ignored).
             passthrough_svg(src, dst)
         else:
             img = decode_image(src, opts)  # SVG fallback routed inside (ADR-15)
             animated = is_animated(img)  # closed-file safe (re-opens when needed)
+            if opts.dpi is not None:
+                # Resolve once per file (ADR-18 three-level judgement);
+                # every frame/page of this source shares the value.
+                src_dpi, is_default = resolve_src_dpi(img, opts.src_dpi)
+                if is_default:
+                    src_dpi_default = src_dpi
             if opts.frames == "all" and animated:
-                return _export_all_frames(img, src, dst, fmt, opts, started)
-            if fmt == "GIF" and (img.format or "").upper() == "GIF" and not scan_enabled(opts):
+                return _export_all_frames(img, src, dst, fmt, opts, started, src_dpi)
+            if (
+                fmt == "GIF"
+                and (img.format or "").upper() == "GIF"
+                and not (scan_enabled(opts) or opts.dpi is not None)
+            ):
                 # GIF -> GIF: faithful re-encode, every frame preserved.
+                # Any pixel-changing switch (FR-15 or --dpi) leaves this
+                # path: resampling P-mode frames needs the RGB detour of
+                # the per-frame branch below.
                 save_gif(extract_frames(img), dst, save_all=True)
             else:
                 if fmt == "GIF" and (img.format or "").upper() == "GIF":
-                    # GIF -> GIF with FR-15 switches active (T-024): each
-                    # frame runs the scan pipeline, then the standard GIF
-                    # colour strategy (alpha binarisation + quantisation) --
-                    # the frames stay multi-frame via save_all (ADR-04).
+                    # GIF -> GIF with pixel-changing switches active (T-024
+                    # FR-15 / T-025 --dpi): each frame runs the scan
+                    # pipeline and the DPI resample, then the standard GIF
+                    # colour strategy (alpha binarisation + quantisation on
+                    # the final pixels) -- the frames stay multi-frame via
+                    # save_all (ADR-04).
                     first_steps = None
                     prepared: list[Image.Image] = []
                     for index, frame in enumerate(extract_frames(img), start=1):
                         frame = apply_exif_orientation(frame)
                         frame = normalize_color_mode(frame)
                         frame, frame_steps = apply_scan_pipeline(frame, opts)
+                        frame = _apply_dpi_step(frame, opts, src_dpi)
                         if index == 1:
                             first_steps = frame_steps or None
                         prepared.append(_to_single_gif_frame(frame))
@@ -380,7 +490,7 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
                 else:
                     if animated:
                         img = extract_first_frame(img)
-                    steps = _save_single_frame(img, dst, fmt, opts)
+                    steps = _save_single_frame(img, dst, fmt, opts, src_dpi)
     except ImageConvError as exc:
         return FileRecord(
             src=src,
@@ -396,4 +506,5 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
         duration_ms=_elapsed_ms(started),
         out_size=dst.stat().st_size,
         steps=steps,
+        src_dpi_default=src_dpi_default,
     )

@@ -230,7 +230,7 @@ _EMBEDDED_PNG_COMPRESS_LEVEL = 6
 _SVG_NS_URI = "http://www.w3.org/2000/svg"
 
 
-def save_svg_container(img: Image.Image, dst: Path) -> Path:
+def save_svg_container(img: Image.Image, dst: Path, dpi: int | None = None) -> Path:
     """Write *img* as an SVG container embedding a lossless PNG (T-022, ADR-16).
 
     The container is a minimal, well-formed SVG document::
@@ -252,10 +252,17 @@ def save_svg_container(img: Image.Image, dst: Path) -> Path:
     profiles are not carried into the container (SVG is not an ICC
     passthrough target).
 
+    *dpi* (T-025, FR-14/ADR-18): with ``--dpi`` the embedded PNG carries
+    the target DPI in its ``pHYs`` metadata ("SVG 输出经内嵌 PNG 携带",
+    ARCHITECTURE.md v1.9) -- the pixel resample itself has already happened
+    in the conversion pipeline before the container is written.  ``None``
+    (no ``--dpi``) embeds a PNG without DPI metadata, exactly as before.
+
     Args:
         img: Fully loaded PIL image (any mode).
         dst: Destination ``.svg`` path; missing parent directories are
             created.
+        dpi: Target DPI for the embedded PNG's metadata (default ``None``).
 
     Returns:
         The path written (``dst``).
@@ -277,12 +284,13 @@ def save_svg_container(img: Image.Image, dst: Path) -> Path:
         # icc_profile=None is explicit: Pillow auto-forwards img.info's
         # profile on PNG save, but SVG is not an ICC passthrough target
         # (ICC_PASSTHROUGH_FORMATS), so the container drops it on purpose.
-        img.save(
-            buffer,
-            format="PNG",
-            compress_level=_EMBEDDED_PNG_COMPRESS_LEVEL,
-            icc_profile=None,
-        )
+        save_params: dict[str, object] = {
+            "compress_level": _EMBEDDED_PNG_COMPRESS_LEVEL,
+            "icc_profile": None,
+        }
+        if dpi is not None:
+            save_params["dpi"] = (int(dpi), int(dpi))
+        img.save(buffer, format="PNG", **save_params)
         uri = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
         document = (
             f'<svg xmlns="{_SVG_NS_URI}" width="{width}" height="{height}" '

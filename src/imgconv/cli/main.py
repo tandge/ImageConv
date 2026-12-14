@@ -31,6 +31,18 @@ sections 3/5/6/9):
   ``auto`` or a -100..100 integer (out of range is a parameter error,
   exit 2; bare flags mean ``auto``).  All of them are accepted and ignored
   for SVG byte passthrough and apply per file/frame/page in every flow.
+- ``--dpi`` / ``--src-dpi`` (T-025, FR-14/ADR-18): positive integers in
+  1..2400 (out of range is a parameter error, exit 2).  ``--dpi``
+  resamples every file/frame/page to the target DPI (LANCZOS, target
+  pixels = source x target/source) and writes the DPI metadata where the
+  target format carries it (PNG/JPG/WEBP/TIFF save params, PDF page
+  resolution, SVG embedded PNG; BMP/GIF resample pixels only); the source
+  DPI comes from ``--src-dpi`` > source metadata > platform fallback
+  (Windows/Linux 96, macOS 72), and a fallback is reported in the JSON
+  (``src_dpi_default``) instead of silently assumed.  ``--dpi`` also lifts
+  the same-format default skip (ADR-11 v1.5 exception, AC-23); for the
+  SVG byte passthrough it is accepted and ignored like every other
+  parameter.
 - stdout/stderr are reconfigured to UTF-8 at entry (ARCHITECTURE.md
   section 9, Windows console).
 
@@ -125,6 +137,22 @@ def _tone_value(value: str) -> int | str:
     return number
 
 
+def _dpi_value(value: str) -> int:
+    """argparse type for ``--dpi``/``--src-dpi`` (T-025, FR-14, ADR-18).
+
+    Both flags share the same domain: a positive integer in 1..2400 (PRD
+    4.2 v1.5, ARCHITECTURE section 6 -- out of range is a parameter error,
+    exit 2).
+    """
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"dpi must be an integer, got {value!r}") from None
+    if not 1 <= number <= 2400:
+        raise argparse.ArgumentTypeError(f"dpi must be in 1..2400, got {number}")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the imgconv argument parser (PRD 4.2 parameter table)."""
     parser = argparse.ArgumentParser(
@@ -182,6 +210,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--pdf-merge",
         action="store_true",
         help="将本次任务全部成功图片按文件名排序合并为单个多页 PDF(仅 -f pdf 时有效)",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=_dpi_value,
+        default=None,
+        metavar="1-2400",
+        help="输出 DPI(1-2400):目标像素=源×目标÷源(LANCZOS 重采样)并按格式写入 DPI 元数据;"
+        "指定后同格式不再默认跳过",
+    )
+    parser.add_argument(
+        "--src-dpi",
+        type=_dpi_value,
+        default=None,
+        metavar="1-2400",
+        help="源 DPI 覆盖(1-2400);未指定时取源元数据,无元数据按平台兜底(Win/Linux 96、macOS 72)",
     )
     parser.add_argument(
         "--perspective",
@@ -356,6 +399,8 @@ def main(argv: list[str] | None = None) -> int:
             frames=args.frames,
             svg_scale=args.svg_scale,
             pdf_merge=args.pdf_merge,
+            dpi=args.dpi,
+            src_dpi=args.src_dpi,
             perspective=args.perspective,
             orient=args.orient,
             deskew=args.deskew,
@@ -369,7 +414,9 @@ def main(argv: list[str] | None = None) -> int:
             return _run_batch_flow(src, Path(args.output), args.format, opts, args.report)
         fmt = normalize_format(args.format)
         detected = detect_format(src)  # content wins over extension; None on failure
-        if detected is not None and detected == fmt and not args.force:
+        if detected is not None and detected == fmt and not args.force and args.dpi is None:
+            # ADR-11 v1.5 exception (T-025, AC-23): --dpi counts as an
+            # output-parameter difference, so the same-format gate opens.
             print(f"错误:{src} 已是 {fmt} 格式;同格式重编码需加 --force", file=sys.stderr)
             return EXIT_PARAM_ERROR
         dst = Path(args.output) / f"{src.stem}.{args.format.lower()}"

@@ -2,14 +2,16 @@
 
 ``save_pdf`` writes one single-page PDF and ``merge_pdf`` streams an
 iterable of images into a single multi-page PDF (``--pdf-merge``).  Every
-page is written by Pillow's built-in PDF encoder at ``resolution=72.0``,
-so one PDF point equals one pixel and the page size equals the image's
-pixel size (72 dpi, ADR-17).  RGB only: alpha-carrying sources are
-composited onto the default background first (PRD FR-03; the converter
-already flattens with the configured ``--bg`` before reaching here, so
-the in-module fallback covers direct callers).  ICC profiles are dropped
-(``PDF`` is not an ICC-passthrough target, ADR-17) and ``-q`` /
-``--lossless`` never reach the encoder (PRD 4.2: accepted, ignored).
+page is written by Pillow's built-in PDF encoder; the page resolution
+defaults to ``72.0`` (one PDF point equals one pixel, page size = pixel
+size, ADR-17), and the *dpi* parameter (T-025, FR-14/ADR-18) carries the
+``--dpi`` target: the page physical size becomes pixels / dpi inches.
+RGB only: alpha-carrying sources are composited onto the default
+background first (PRD FR-03; the converter already flattens with the
+configured ``--bg`` before reaching here, so the in-module fallback covers
+direct callers).  ICC profiles are dropped (``PDF`` is not an
+ICC-passthrough target, ADR-17) and ``-q`` / ``--lossless`` never reach
+the encoder (PRD 4.2: accepted, ignored).
 
 ``merge_pdf`` keeps at most one page image in memory at a time (NFR-02):
 the first image creates the document and every following image is appended
@@ -17,7 +19,9 @@ incrementally (``append=True`` re-writes the live page tree), so a lazy
 generator feeding the iterable is consumed strictly page by page.  Page
 order equals iteration order -- the caller collects pages in filename
 order (ARCHITECTURE.md section 3; ``--frames all`` expansions arrive in
-frame order from :func:`imgconv.core.converter.iter_pdf_pages`).
+frame order from :func:`imgconv.core.converter.iter_pdf_pages`).  With
+*dpi* every page's physical size is computed from **its own** pixel size
+(ARCHITECTURE.md v1.9: ``--pdf-merge`` 各页按各自像素 ÷ 目标 DPI 独立计算).
 """
 
 from __future__ import annotations
@@ -32,10 +36,12 @@ from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha, normalize_color_
 
 __all__ = ["merge_pdf", "save_pdf"]
 
-#: Page resolution: 72 dpi makes one PDF point equal one pixel, so the page
-#: is the image's pixel size (ADR-17).  This mirrors the ``PDF`` row of
-#: ``FORMAT_SAVE_PARAMS`` (saver.py); pdfops is the implementing entry point
-#: for that row, exactly as gifops implements the ``GIF`` row.
+#: Default page resolution: 72 dpi makes one PDF point equal one pixel, so
+#: the page is the image's pixel size (ADR-17).  This mirrors the ``PDF``
+#: row of ``FORMAT_SAVE_PARAMS`` (saver.py); pdfops is the implementing
+#: entry point for that row, exactly as gifops implements the ``GIF`` row.
+#: T-025 (FR-14/ADR-18): callers pass the ``--dpi`` target here, and the
+#: page physical size becomes pixels / dpi.
 _RESOLUTION = 72.0
 
 
@@ -60,17 +66,21 @@ def _ensure_parent_dir(dst: Path) -> None:
         raise FileSystemError(dst, f"cannot create output directory: {exc}") from exc
 
 
-def save_pdf(img: Image.Image, dst: Path) -> Path:
-    """Save *img* as a single-page PDF (page = pixel size, 72 dpi, ADR-17).
+def save_pdf(img: Image.Image, dst: Path, dpi: float = _RESOLUTION) -> Path:
+    """Save *img* as a single-page PDF (page = pixels / *dpi*, ADR-17/ADR-18).
 
     The page is written in RGB: alpha-carrying inputs are composited onto
     the default background (white) here, while the conversion pipeline
     flattens onto the configured ``--bg`` before calling.  ICC profiles
-    are dropped; encoder quality options do not apply.
+    are dropped; encoder quality options do not apply.  *dpi* defaults to
+    72 (one point per pixel); with ``--dpi`` the caller passes the target
+    DPI so the page physical size becomes pixels / dpi inches (T-025,
+    FR-14: print size stays constant across the resample).
 
     Args:
         img: Image to embed as the only page.
         dst: Destination PDF path (parent directories are created).
+        dpi: Page resolution in DPI (default 72; ``--dpi`` target).
 
     Returns:
         *dst* (the written path).
@@ -83,13 +93,13 @@ def save_pdf(img: Image.Image, dst: Path) -> Path:
     _ensure_parent_dir(dst)
     page = _prepare_page(img)
     try:
-        page.save(dst, format="PDF", resolution=_RESOLUTION)
+        page.save(dst, format="PDF", resolution=float(dpi))
     except (OSError, ValueError) as exc:
         raise EncodeError(dst, f"failed to save PDF: {exc}") from exc
     return dst
 
 
-def merge_pdf(images: Iterable[Image.Image], dst: Path) -> Path:
+def merge_pdf(images: Iterable[Image.Image], dst: Path, dpi: float = _RESOLUTION) -> Path:
     """Merge *images* into one multi-page PDF at *dst* (``--pdf-merge``).
 
     Every image becomes exactly one page, in iteration order; page
@@ -97,11 +107,15 @@ def merge_pdf(images: Iterable[Image.Image], dst: Path) -> Path:
     generator: pages are consumed one at a time and appended incrementally,
     so no more than one source image is resident in memory at any moment
     (NFR-02).  The caller is responsible for the page order (filename
-    sort, including ``--frames all`` expansions in frame order).
+    sort, including ``--frames all`` expansions in frame order).  *dpi*
+    defaults to 72; with ``--dpi`` the caller passes the target DPI and
+    each page's physical size is computed independently from **its own**
+    pixel size (ARCHITECTURE.md v1.9: 各页按各自像素 ÷ 目标 DPI 独立计算).
 
     Args:
         images: Images to embed, one page each, in target page order.
         dst: Destination PDF path (parent directories are created).
+        dpi: Page resolution in DPI (default 72; ``--dpi`` target).
 
     Returns:
         *dst* (the written path).
@@ -112,15 +126,16 @@ def merge_pdf(images: Iterable[Image.Image], dst: Path) -> Path:
         EncodeError: Pillow fails to encode or write the document.
     """
     dst = Path(dst)
+    resolution = float(dpi)
     iterator = iter(images)
     first = next(iterator, None)
     if first is None:
         raise ParamError(dst, "merge_pdf requires at least one image")
     _ensure_parent_dir(dst)
     try:
-        _prepare_page(first).save(dst, format="PDF", resolution=_RESOLUTION)
+        _prepare_page(first).save(dst, format="PDF", resolution=resolution)
         for img in iterator:
-            _prepare_page(img).save(dst, format="PDF", append=True, resolution=_RESOLUTION)
+            _prepare_page(img).save(dst, format="PDF", append=True, resolution=resolution)
     except (OSError, ValueError) as exc:
         raise EncodeError(dst, f"failed to save PDF: {exc}") from exc
     return dst

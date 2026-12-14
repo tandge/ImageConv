@@ -13,7 +13,9 @@
   (keeps AC-06 "失败文件路径与原因" semantics);
 - a same-format source is ``skipped`` unless ``opts.force`` is set (the
   per-file equivalent of the single-file ``--force`` gate; GIF->GIF with
-  ``--force`` keeps working, AC-10);
+  ``--force`` keeps working, AC-10) -- except that ``--dpi`` lifts the
+  skip (ADR-11 v1.5 exception, T-025/AC-23: an output-parameter
+  difference);
 - output names are sanitised component-wise (:func:`sanitize_filename`,
   ADR-06/NFR-04) and existing targets are disambiguated with ``_1``/``_2``
   suffixes unless ``opts.overwrite`` clears the way (:func:`resolve_conflict`).
@@ -36,6 +38,7 @@ from imgconv.core.converter import (
     convert_one,
     decode_image,
 )
+from imgconv.core.dpiops import resolve_src_dpi
 from imgconv.core.errors import FileSystemError, ImageConvError, ParamError
 from imgconv.core.loader import detect_format
 from imgconv.core.pdfops import merge_pdf
@@ -176,7 +179,10 @@ def _process_file(
                 reason=f"not an image or unsupported format: {src.suffix or '(no extension)'}",
             )
         detected = detect_format(src)  # content wins over extension
-        if detected is not None and detected == target and not opts.force:
+        if detected is not None and detected == target and not opts.force and opts.dpi is None:
+            # ADR-11 v1.5 exception (T-025, AC-23): --dpi counts as an
+            # output-parameter difference, so a same-format file with --dpi
+            # is converted instead of skipped.
             return FileRecord(
                 src=src,
                 dst=dst,
@@ -223,13 +229,17 @@ def _run_merge(
     1. validation -- every scanned file goes through the same eligibility
        and same-format gates as the normal flow, then a full decode
        (``decode_image``) decides ``success`` / ``failed``; no image is
-       kept resident.  Non-eligible files are ``skipped``.
+       kept resident.  Non-eligible files are ``skipped``.  With ``--dpi``
+       (T-025) the source DPI is resolved here once per file so a platform
+       fallback lands on the success record (``src_dpi_default``).
     2. merge -- the successful sources, in scan order (``scan_files``
        sorts by path, i.e. filename string order, never directory
        enumeration order), stream through the steps-carrying internal page
-       generator (:func:`_iter_prepared_pages`, T-024) into :func:`merge_pdf`
-       one page at a time, so each source keeps its first page's scan step
-       records.
+       generator (:func:`_iter_prepared_pages`, T-024; T-025: each page is
+       resampled to the target DPI) into :func:`merge_pdf` one page at a
+       time, so each source keeps its first page's scan step records; the
+       document is written at the ``--dpi`` target resolution (page
+       physical size = pixels / DPI, ADR-18).
 
     Output is a single merged PDF; no per-file PDFs are written.  Success
     records point at the merged document (``out_size`` = its size after the
@@ -255,8 +265,13 @@ def _run_merge(
                 )
             )
             continue
+        src_dpi_default: int | None = None
         try:  # full decode decides success; the image is dropped right after
-            decode_image(src, opts)
+            img = decode_image(src, opts)
+            if opts.dpi is not None:  # ADR-18: resolve once, report fallbacks
+                _src_dpi, is_default = resolve_src_dpi(img, opts.src_dpi)
+                if is_default:
+                    src_dpi_default = _src_dpi
         except ImageConvError as exc:
             report.records.append(
                 FileRecord(
@@ -275,6 +290,7 @@ def _run_merge(
                 dst=merged_dst,
                 status="success",
                 duration_ms=round((time.perf_counter() - started) * 1000),
+                src_dpi_default=src_dpi_default,
             )
         )
     if not eligible:
@@ -295,7 +311,7 @@ def _run_merge(
                 pages += 1
                 yield page
 
-    merge_pdf(counting_pages(), merged_dst)
+    merge_pdf(counting_pages(), merged_dst, dpi=float(opts.dpi) if opts.dpi else 72.0)
     report.pdf_merge = (merged_dst, pages)
     merged_size = merged_dst.stat().st_size
     success_records = [record for record in report.records if record.status == "success"]
