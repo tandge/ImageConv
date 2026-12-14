@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import shutil
 
-import numpy as np
 import pytest
 from PIL import Image
 
@@ -92,6 +91,8 @@ def test_pipeline_records_six_steps_in_adr19_order(make_document_image):
 
 
 def test_correct_perspective_rectifies_tilted_document(make_perspective_photo):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     photo = Image.open(make_perspective_photo())
     warped, step = correct_perspective(photo)
     assert step.status == "applied"
@@ -127,6 +128,8 @@ def test_correct_perspective_rejects_tiny_images(make_image):
 
 @pytest.mark.parametrize("degrees", [90, 180, 270])
 def test_rotate_orientation_auto_restores_upright(make_document_image, degrees):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     upright = make_document_image(seed=2)
     rotated = upright.transpose(_ROTATE[degrees])
     out, step = rotate_orientation(rotated, "auto")
@@ -154,6 +157,8 @@ def test_rotate_orientation_low_confidence_is_noop(make_image):
 
 @pytest.mark.parametrize("degrees", [90, 180, 270])
 def test_rotate_orientation_manual_is_exact_transpose(make_document_image, degrees):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = make_document_image(seed=4)
     out, step = rotate_orientation(img, str(degrees))
     assert step.status == "applied"
@@ -167,6 +172,8 @@ def test_orientation_accuracy_on_balanced_suite(make_document_image):
     13 seeds x 4 directions = 52 in-memory documents; a run counts as
     correct only when auto mode lands the page pixel-identically upright.
     """
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     docs_per_direction = 13
     correct = 0
     total = 0
@@ -217,6 +224,8 @@ def test_deskew_detect_failed_beyond_twenty_degrees(make_document_image):
 
 
 def test_trim_removes_black_frame_exactly(make_black_border_page):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     src = make_black_border_page(border=16)
     out, step = trim_borders(Image.open(src))
     assert step.status == "applied"
@@ -247,6 +256,8 @@ def test_trim_detect_failed_on_fully_dark_image(make_image):
 
 
 def test_tone_auto_brightens_dark_page(make_dark_page):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = Image.open(make_dark_page(paper=70))
     before = float(np.asarray(img.convert("L")).mean())
     out, step = adjust_tone(img, "auto", "auto")
@@ -257,6 +268,8 @@ def test_tone_auto_brightens_dark_page(make_dark_page):
 
 
 def test_tone_auto_dims_overexposed_page(make_image):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = Image.open(make_image("PNG", color=(245, 245, 245)))
     before = float(np.asarray(img.convert("L")).mean())
     out, step = adjust_tone(img, "auto", "auto")
@@ -266,6 +279,8 @@ def test_tone_auto_dims_overexposed_page(make_image):
 
 
 def test_tone_auto_stretches_low_contrast_page(make_low_contrast_page):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = Image.open(make_low_contrast_page(spread=16))
     before = np.asarray(img.convert("L"))
     out, step = adjust_tone(img, "auto", "auto")
@@ -284,6 +299,8 @@ def test_tone_auto_is_strict_noop_on_normal_page(make_noise_image):
 
 
 def test_tone_manual_values_and_explicit_zero(make_noise_image):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = Image.open(make_noise_image(fmt="PNG"))
     before = np.asarray(img.convert("L")).astype(np.float64)
     brighter, step_b = adjust_tone(img, 50, 0)
@@ -299,6 +316,8 @@ def test_tone_manual_values_and_explicit_zero(make_noise_image):
 
 
 def test_bw_output_is_one_bit(make_document_page):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     out = to_bw(Image.open(make_document_page(seed=8)))
     assert out.mode == "1"
     arr = np.asarray(out)
@@ -308,6 +327,8 @@ def test_bw_output_is_one_bit(make_document_page):
 
 
 def test_bw_composites_alpha_onto_white(make_transparent_png):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = Image.open(make_transparent_png())  # right half fully transparent
     out = to_bw(img)
     assert out.mode == "1"
@@ -342,6 +363,8 @@ def test_pipeline_deskews_before_trimming(make_skewed_scan_page):
     deskew straightens it do the black rows/columns become full border lines
     the trimmer can cut, which is exactly the composition asserted here.
     """
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     img = Image.open(make_skewed_scan_page())
     out, steps = apply_scan_pipeline(img, ConvertOptions(deskew=True, trim=True))
     assert [step.name for step in steps] == STEP_ORDER  # ADR-19 order, fixed
@@ -442,6 +465,8 @@ def test_exif_orientation_reset_after_geometry(make_document_image):
 
 
 def test_geometry_preserves_alpha_exactly(make_document_image):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     base = make_document_image(seed=12).convert("RGB")
     alpha = Image.new("L", base.size, 255)
     alpha.paste(Image.new("L", (base.width // 2, base.height), 0), (base.width // 2, 0))
@@ -505,6 +530,8 @@ def test_cli_bare_tone_flags_mean_auto(make_image, tmp_path):
 
 
 def test_cli_orient_rotates_output_pixels(make_document_page, tmp_path):
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     src = make_document_page(seed=14)
     out_dir = tmp_path / "out"
     code = main(["-i", str(src), "-o", str(out_dir), "-f", "png", "--force", "--orient", "180"])

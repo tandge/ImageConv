@@ -21,6 +21,14 @@ section 3 step 5, after this pipeline); after any geometric correction the
 EXIF Orientation tag is reset to 1 (no double rotation in viewers); the
 ``info`` / ``filename`` metadata travel with every replaced image
 (ARCHITECTURE.md section 9, ADR-08).
+
+``cv2`` / ``numpy`` are imported inside the analysis functions on first
+use, not at module scope: importing this module (every ``convert_one`` /
+``run_batch`` call does, via converter.py) must stay free of the native
+stacks' load cost while no FR-15 switch is enabled (zero overhead), and
+opencv's bundled codec libraries must not be resident alongside libheif
+while the HEIC tests encode their runtime samples -- on macOS CI that
+coexistence segfaults inside libheif (T-024 delivery note).
 """
 
 from __future__ import annotations
@@ -28,13 +36,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-import cv2
-import numpy as np
 from PIL import Image
 
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha
 
-if TYPE_CHECKING:  # ConvertOptions lives in converter.py; annotation-only import
+if TYPE_CHECKING:
+    # ConvertOptions lives in converter.py; numpy is only needed for the
+    # ``np.ndarray`` annotations -- both are annotation-only imports, the
+    # runtime numpy import stays deferred inside the functions (see the
+    # module docstring).
+    import numpy as np
+
     from imgconv.core.converter import ConvertOptions
 
 __all__ = [
@@ -125,11 +137,15 @@ def scan_enabled(opts: ConvertOptions) -> bool:
 
 def _grayscale(img: Image.Image) -> np.ndarray:
     """Luminance array (uint8, HxW) for analysis; never modifies the image."""
+    import numpy as np  # deferred: see the module docstring
+
     return np.asarray(img.convert("L"), dtype=np.uint8)
 
 
 def _downscale(arr: np.ndarray, max_side: int) -> np.ndarray:
     """Shrink *arr* so its largest side is at most *max_side* (identity if small)."""
+    import cv2  # deferred: see the module docstring
+
     height, width = arr.shape[:2]
     factor = min(1.0, max_side / max(height, width))
     if factor >= 1.0:
@@ -140,6 +156,8 @@ def _downscale(arr: np.ndarray, max_side: int) -> np.ndarray:
 
 def _otsu(arr: np.ndarray) -> int:
     """Otsu threshold of a uint8 single-channel array."""
+    import cv2  # deferred: see the module docstring
+
     threshold, _ = cv2.threshold(arr, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
     return int(threshold)
 
@@ -194,6 +212,8 @@ def _reset_exif_orientation(img: Image.Image) -> Image.Image:
 
 def _border_fill(img: Image.Image) -> tuple[int, ...]:
     """Median of the border pixels -- the likely background / scanner colour."""
+    import numpy as np  # deferred: see the module docstring
+
     arr = np.asarray(_expand_for_processing(img))
     border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
     median = np.atleast_1d(np.median(border, axis=0))
@@ -226,6 +246,8 @@ def _rotate_image(img: Image.Image, angle: float) -> Image.Image:
 
 def _order_corners(points: np.ndarray) -> np.ndarray:
     """Order quad points as top-left, top-right, bottom-right, bottom-left."""
+    import numpy as np  # deferred: see the module docstring
+
     sums = points.sum(axis=1)
     diffs = points[:, 0] - points[:, 1]
     ordered = np.empty((4, 2), dtype=np.float32)
@@ -244,6 +266,9 @@ def correct_perspective(img: Image.Image) -> tuple[Image.Image, ScanStep]:
     boundary or a page too small to trust -> ``detect-failed`` and the input
     is passed through unchanged.
     """
+    import cv2  # deferred: see the module docstring
+    import numpy as np  # deferred: see the module docstring
+
     fail = lambda why: (  # noqa: E731 - local tuple constructor
         img,
         ScanStep("perspective", "detect-failed", why),
@@ -335,6 +360,8 @@ def _detect_orientation(img: Image.Image) -> tuple[int, str] | None:
     to -- top-left lean means upright, bottom means 180, left means the
     page was rotated 90 CCW (fix with 270), right means 270 CCW (fix 90).
     """
+    import numpy as np  # deferred: see the module docstring
+
     mask = _ink_mask(img)
     height, width = mask.shape
     row = mask.sum(axis=1).astype(np.float64)
@@ -391,6 +418,9 @@ def rotate_orientation(img: Image.Image, mode: str) -> tuple[Image.Image, ScanSt
 
 def _skew_score(mask: np.ndarray, angle: float) -> float:
     """Row-ink variance of the (padded) ink mask rotated CCW by *angle*."""
+    import cv2  # deferred: see the module docstring
+    import numpy as np  # deferred: see the module docstring
+
     matrix = cv2.getRotationMatrix2D((mask.shape[1] / 2.0, mask.shape[0] / 2.0), angle, 1.0)
     rotated = cv2.warpAffine(
         mask,
@@ -415,6 +445,9 @@ def _detect_skew_angle(img: Image.Image) -> tuple[float, float]:
     where *improvement* is the best variance over the 0-degree variance
     (1.0 = nothing detectable).
     """
+    import cv2  # deferred: see the module docstring
+    import numpy as np  # deferred: see the module docstring
+
     mask = (_ink_mask(img, 400).astype(np.uint8)) * 255
     pad = int(0.5 * max(mask.shape))
     padded = cv2.copyMakeBorder(mask, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
@@ -532,11 +565,15 @@ def trim_borders(img: Image.Image) -> tuple[Image.Image, ScanStep]:
 
 
 def _clip_u8(arr: np.ndarray) -> np.ndarray:
+    import numpy as np  # deferred: see the module docstring
+
     return np.clip(arr, 0, 255).astype(np.uint8)
 
 
 def _apply_tone_matrix(img: Image.Image, shift: int, factor: float, pivot: float) -> Image.Image:
     """``(x - pivot) * factor + pivot + shift`` on the colour bands, alpha kept."""
+    import numpy as np  # deferred: see the module docstring
+
     base = _expand_for_processing(img)
     arr = np.asarray(base).astype(np.float32)
     has_alpha = base.mode in ("LA", "RGBA")
@@ -564,6 +601,8 @@ def _tone_part(
     brightness knob is busy lifting it (they correct independent anomalies,
     never fight each other).
     """
+    import numpy as np  # deferred: see the module docstring
+
     luminance = np.asarray(img.convert("L"), dtype=np.float64)
     if value != "auto":
         manual = int(value)
@@ -634,6 +673,8 @@ def to_bw(img: Image.Image) -> Image.Image:
     1-bit images cannot carry alpha, so alpha sources are composited onto
     white first (transparent areas read as paper, not ink).
     """
+    import numpy as np  # deferred: see the module docstring
+
     base = img
     if img.mode in ALPHA_MODES or (img.mode == "P" and img.info.get("transparency") is not None):
         base = flatten_alpha(img)

@@ -9,12 +9,17 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
 from PIL import Image, ImageCms
 
 from imgconv.core.loader import register_heif_opener_once
+
+if TYPE_CHECKING:  # numpy is only needed for the ``np.ndarray`` annotation;
+    # the runtime import stays deferred inside the helpers so the HEIC
+    # encode tests run without a resident numpy (see T-024 delivery notes).
+    import numpy as np
 
 _FORMAT_EXTENSIONS = {
     "BMP": "bmp",
@@ -372,6 +377,8 @@ def _document_pixels(width: int, height: int, rng: random.Random) -> np.ndarray:
     the orientation detector latches onto; the line structure is what the
     deskew projection profile locks onto.
     """
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     page = np.full((height, width), 255, dtype=np.uint8)
     left = 16 + rng.randrange(12)
     right = width - 16 - rng.randrange(12)
@@ -475,6 +482,8 @@ def make_black_border_page(tmp_path: Path) -> Callable[..., Path]:
     def _make(border: int = 16, seed: int = 0, width: int = 200, height: int = 240) -> Path:
         rng = random.Random(9000 + seed)
         inner = _document_pixels(width - 2 * border, height - 2 * border, rng)
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
         canvas = np.zeros((height, width), dtype=np.uint8)
         canvas[border : height - border, border : width - border] = inner
         path = tmp_path / f"bordered_{next(counter)}.png"
@@ -492,6 +501,8 @@ def make_dark_page(tmp_path: Path) -> Callable[..., Path]:
     def _make(paper: int = 70, seed: int = 0, width: int = 200, height: int = 240) -> Path:
         rng = random.Random(9000 + seed)
         arr = _document_pixels(width, height, rng)
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
         dark = np.round(arr * (paper / 255.0)).astype(np.uint8)
         path = tmp_path / f"dark_{next(counter)}.png"
         Image.fromarray(dark).save(path, format="PNG")
@@ -506,6 +517,8 @@ def make_low_contrast_page(tmp_path: Path) -> Callable[..., Path]:
     counter = iter(range(1000))
 
     def _make(spread: int = 16, seed: int = 0, width: int = 200, height: int = 240) -> Path:
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
         rng = np.random.default_rng(9000 + seed)
         arr = (128 - spread // 2 + rng.integers(0, spread + 1, size=(height, width))).astype(
             np.uint8
@@ -533,6 +546,8 @@ def _perspective_coeffs(
         rhs.append(u)
         rows.append([0, 0, 0, x, y, 1, -v * x, -v * y])
         rhs.append(v)
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
     coeffs, *_ = np.linalg.lstsq(
         np.array(rows, dtype=float), np.array(rhs, dtype=float), rcond=None
     )
