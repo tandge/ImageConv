@@ -74,6 +74,34 @@ def test_help_documents_m4_parameter_constraints(capsys):
         assert spelling in out
 
 
+def test_help_documents_m5_parameters_and_constraints(capsys):
+    # T-026 / AC-07 / ARCHITECTURE.md section 6 (v1.9 落位): --dpi/--src-dpi
+    # and the six FR-15 scan switches stay documented in --help with the
+    # domains that exit 2 outside them (1-2400, auto|-100..100, the
+    # auto/90/180/270 orientation modes), the platform fallback values
+    # (Win/Linux 96, macOS 72) and the AC-23 same-format exception.
+    main(["--help"])
+    out = capsys.readouterr().out
+    for token in (
+        "--dpi",
+        "--src-dpi",
+        "--perspective",
+        "--orient",
+        "--deskew",
+        "--trim",
+        "--brightness",
+        "--contrast",
+        "--grayscale",
+        "--bw",
+    ):
+        assert token in out, f"missing {token} in --help"
+    assert "1-2400" in out  # --dpi/--src-dpi domain (1..2400, exit 2 outside)
+    assert "-100..100" in out  # --brightness/--contrast domain
+    assert "90/180/270" in out  # --orient modes (argparse choices)
+    assert "同格式不再默认跳过" in out  # AC-23: --dpi lifts the same-format skip
+    assert "96" in out and "72" in out  # platform fallback values (ADR-18)
+
+
 def test_invalid_format_exits_2_and_names_parameter(capsys):
     assert main(["-i", "x.png", "-o", "out", "-f", "xyz"]) == 2
     err = capsys.readouterr().err

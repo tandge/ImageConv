@@ -1,10 +1,10 @@
 # ImageConv
 
-基于 Python Pillow 的命令行图片格式转换工具:BMP / PNG / JPG / WEBP / TIFF / GIF 六种位图格式互相转换,并支持 HEIC / SVG 输入(解码 / 栅格化)与 SVG / PDF 输出(位图嵌入容器 / 单页文档);支持单文件与批量目录处理、质量参数可配置、多图合并 PDF,全流程由 GitHub Actions 质量门禁 + 本地对等流水线保障。
+基于 Python Pillow 的命令行图片格式转换工具:BMP / PNG / JPG / WEBP / TIFF / GIF 六种位图格式互相转换,并支持 HEIC / SVG 输入(解码 / 栅格化)与 SVG / PDF 输出(位图嵌入容器 / 单页文档);支持单文件与批量目录处理、质量参数可配置、多图合并 PDF、DPI 输出控制与扫描图片预处理(透视 / 方向 / 纠偏 / 裁边 / 色调 / 灰度黑白),全流程由 GitHub Actions 质量门禁 + 本地对等流水线保障。
 
 - 目标用户:需要批量处理图片的开发者、设计师、内容运营人员
 - 运行环境:Python >= 3.10,< 3.13(示例实测于 Python 3.11;Pillow >= 10.2, < 12.0 随安装自动带上)
-- 当前版本:1.1.0
+- 当前版本:1.2.0
 
 ## 1. 格式支持矩阵
 
@@ -39,7 +39,7 @@ HEIC 仅作输入(解码主图),PDF 仅作输出;SVG 输入(栅格化)与输出(
 | HEIC(仅输入) | 支持 | 有损(HEVC) | 仅取主图 | 多图容器取主图;`--frames` 对 HEIC 无效 |
 | SVG(输入) | 支持(渲染保留) | 矢量,栅格化成位图 | 否 | 按固有尺寸 1:1 栅格化(`--svg-scale` 缩放);无固有尺寸按宽 1024;含脚本/外部引用直接拒绝 |
 | SVG(输出) | 支持(内嵌 PNG 8-bit alpha) | 无损(内嵌 PNG,级别 6) | 否 | 合法 SVG 容器,base64 内嵌位图;`-q`/`--lossless` 无效 |
-| PDF(仅输出) | 不支持(合成背景色) | 有损(DCT/JPEG) | — | 每图一页,页面尺寸 = 图像像素(72dpi);`-q`/`--lossless` 无效 |
+| PDF(仅输出) | 不支持(合成背景色) | 有损(DCT/JPEG) | — | 每图一页,页面尺寸 = 图像像素(72dpi;`--dpi` 指定目标 DPI 时为 像素 ÷ DPI);`-q`/`--lossless` 无效 |
 
 ## 2. 安装
 
@@ -56,28 +56,30 @@ pip install -e ".[dev]"
 **方式二:从 GitHub Release 下载 wheel 安装**
 
 ```bash
-pip install imgconv-1.1.0-py3-none-any.whl
+pip install imgconv-1.2.0-py3-none-any.whl
 ```
 
 **方式三:从 GitHub Release 下载源码包(sdist)安装**
 
 ```bash
-pip install imgconv-1.1.0.tar.gz
+pip install imgconv-1.2.0.tar.gz
 ```
 
 安装后验证:
 
 ```bash
 imgconv --version
-# 1.1.0
+# 1.2.0
 ```
 
 > Windows 提示:若 pip 警告 `The script imgconv.exe is installed in ... which is not on PATH`,请把该 Scripts 目录加入 PATH,或改用 `python -m imgconv...` 所在环境直接运行 `imgconv`。
 
-**运行时依赖说明**(v1.1.0 起):Pillow、pillow-heif(HEIC 解码)、svglib + reportlab(SVG 栅格化)。
+**运行时依赖说明**:Pillow、pillow-heif(HEIC 解码,v1.1.0 起)、svglib + reportlab(SVG 栅格化,v1.1.0 起)、opencv-python-headless(扫描预处理,v1.2.0 起)。
 
 - Windows / macOS:全部依赖均有预编译 wheel,`pip install` 直接完成。
-- Linux:svglib 的传递依赖 pycairo 无预编译 wheel(需源码编译),安装前先装系统 Cairo 开发库——Ubuntu/Debian:`sudo apt-get install -y libcairo2-dev pkg-config`(本项目 CI 即此配置);装好后 `pip install` 一次编译,之后运行不再依赖编译环境。
+- Linux:svglib 的传递依赖 pycairo 无预编译 wheel(需源码编译),安装前先装系统 Cairo 开发库——Ubuntu/Debian:`sudo apt-get install -y libcairo2-dev pkg-config`(本项目 CI 即此配置);装好后 `pip install` 一次编译,之后运行不再依赖编译环境。opencv-python-headless 各平台均有预编译 wheel,无额外系统依赖(headless 版不带 GUI 组件,服务器环境友好)。
+
+> 说明:不启用任何扫描预处理开关时,opencv 相关代码完全不被加载(延迟导入),只用基础转换时无需关心该依赖的加载开销。
 
 ## 3. 快速上手与常用示例
 
@@ -146,7 +148,7 @@ imgconv -i images -o converted_top -f jpg --no-recursive  # 仅处理第一层
 imgconv -i images -o converted_r -f jpg --report report.json
 ```
 
-`report.json` 为 UTF-8 JSON(缩进 2),包含 `total / success_count / failed_count / skipped_count / records`,每条 record 含 `src / dst / status / duration_ms / out_size / reason`。单文件转换同样可用 `--report`(产出单记录报告);报告写出失败按致命错误处理(退出码 3)。
+`report.json` 为 UTF-8 JSON(缩进 2),包含 `total / success_count / failed_count / skipped_count / records`,每条 record 含 `src / dst / status / duration_ms / out_size / reason / steps / src_dpi_default`(v1.2.0 新增:`steps` 为六步预处理记录,仅启用任一扫描开关时非空;`src_dpi_default` 仅在实际用到平台兜底 DPI 时非空,见 §3.9)。单文件转换同样可用 `--report`(产出单记录报告);报告写出失败按致命错误处理(退出码 3)。
 
 ### 3.7 多帧输入(见第 5 节 --frames)
 
@@ -178,16 +180,59 @@ imgconv -i images -o output -f pdf --pdf-merge               # 批量:全部成�
 - PDF 每图一页、页面尺寸 = 图像像素(72dpi);RGB 页由 Pillow 内置编码器写成 JPEG(DCT 有损,无质量旋钮,`-q` 对 PDF 无效)。
 - `--pdf-merge` 仅在 `-f pdf` 时有效(否则参数错误,退出码 2):合并产物为单个多页 PDF,命名 `<输入目录名>.pdf`(单文件输入为 `<文件名>.pdf`),逐文件 PDF 输出被抑制;页序 = 文件名排序;包含全部成功图片(含 `--frames all` 展开的帧);验证通过后逐页惰性合并,合并中途失败按致命错误处理(退出码 3)。
 
+### 3.9 DPI 控制(--dpi / --src-dpi,v1.2.0)
+
+```bash
+imgconv -i scan300.png -o output -f png --dpi 150     # 300DPI 源 -> 1500x1200,打印尺寸不变
+imgconv -i nometa.png -o output -f png --src-dpi 300 --dpi 600   # 无元数据:按 300 计,放大 2 倍
+imgconv -i photo.png -o output -f pdf --dpi 300       # PDF 页物理尺寸 = 像素 ÷ 300
+imgconv -i photos -o output -f png --dpi 200 --report r.json     # 批量 + 兜底值入报告
+```
+
+要点:
+
+- **目标像素 = 源像素 × (目标 DPI ÷ 源 DPI)**,宽高独立取整,LANCZOS 重采样;重采样位于流水线最后一步插值(GIF 调色板量化之前,量化取自最终像素)。
+- **源 DPI 三级判定**:`--src-dpi`(强制覆盖)> 源文件元数据(0 < DPI ≤ 2400 视为有效)> 平台兜底。
+- **平台兜底差异(有意设计)**:源无 DPI 元数据且未指定 `--src-dpi` 时,Windows/Linux 按 96、macOS 按 72 计——各平台历史屏幕默认值,工具链通用假设。
+- **兜底可追溯(`src_dpi_default` 语义)**:只要实际用到了平台兜底,JSON 报告对应记录的 `src_dpi_default` 字段会写明所用兜底值(96 或 72),绝不静默假定;未用到兜底(显式指定或元数据有效)时该字段为 `null`。
+- **元数据写入**:PNG/JPG/TIFF 按格式写入 DPI 元数据;PDF 页面分辨率 = 目标 DPI(物理尺寸 = 像素 ÷ DPI,`--pdf-merge` 各页按各自像素独立定尺寸);SVG 输出经内嵌 PNG 的 `pHYs` 携带。**BMP/GIF 容器无 DPI 字段**(WEBP 容器同样无法落盘):仅做像素重采样,不视为失败;输出 DPI 元数据以能落盘的格式为准。
+- **同格式例外**:指定 `--dpi` 后,同格式转换不再默认跳过(视作输出参数差异,无需 `--force`);`--frames all` 逐帧重采样;SVG→SVG 字节透传对 `--dpi` 接受并忽略(字节拷贝无法重采样)。
+- **取值域**:`--dpi` / `--src-dpi` 均为 1-2400 正整数,超界为参数错误(退出码 2)。
+
+### 3.10 扫描预处理(六项独立开关,v1.2.0)
+
+面向扫描件 / 拍照文档的矫正流水线,六项独立开关、固定顺序、可自由组合:
+
+```bash
+imgconv -i scan.png -o output -f png --deskew --trim          # 纠偏 + 裁黑边
+imgconv -i photo_doc.jpg -o output -f png --perspective --orient auto
+imgconv -i dark_scan.png -o output -f png --brightness          # 自动亮度(偏暗才校正)
+imgconv -i page.png -o output -f png --brightness 20 --contrast 10   # 手动值覆盖自动模式
+imgconv -i page.png -o output -f png --grayscale                # 8-bit 灰度
+imgconv -i page.png -o output -f png --bw                       # 1-bit 黑白(Otsu;与 --grayscale 同用时优先)
+```
+
+要点:
+
+- **固定管线顺序**:透视校正 → 方向(`--orient auto` 自动检测或固定 90/180/270)→ 倾斜纠偏(±20 度内)→ 裁除四周暗边 → 色调(亮度/对比度)→ 灰度/黑白。顺序与开关多少无关,结果可预期。
+- **优雅降级**:检测失败不报错——透视找不到页面四角、倾斜超限、无明显暗边时,该步骤跳过或直通,转换继续(报告 `steps` 标注各步状态)。
+- **色调取值**:`--brightness`/`--contrast` 带 `auto`(裸开关即 auto)或 -100..100 整数;`auto` 对正常图像为 no-op(逐像素一致),检测到偏暗/偏亮/低对比才保守校正;手动值直接覆盖;`0` = 确认不调整。
+- **steps 入报告**:`--report` JSON 每条记录含 `steps`(六步的 name/status/detail,仅启用任一开关时出现;未启用为 `null`),与 `src_dpi_default` 同为 v1.2.0 新增字段。
+- 全部开关对 SVG 字节透传接受并忽略;`--frames all` / `--pdf-merge` 逐帧 / 逐页应用;重采样(若同时指定 `--dpi`)位于全部预处理之后。
+
 ## 4. CLI 参数完整表
 
-以下为 `imgconv --help` 在 v1.1.0 的实际输出(以此为准):
+以下为 `imgconv --help` 在 v1.2.0 的实际输出(以此为准):
 
 ```text
 usage: imgconv [-h] [--version] [-i INPUT] [-o OUTPUT]
                [-f {bmp,png,jpg,webp,tiff,gif,svg,pdf}] [-q 1-100]
                [--lossless] [--bg HEX] [--force] [--overwrite] [--report PATH]
                [--frames {first,all}] [--svg-scale FLOAT] [--pdf-merge]
-               [-r | --recursive | --no-recursive]
+               [--dpi 1-2400] [--src-dpi 1-2400] [--perspective]
+               [--orient MODE] [--deskew] [--trim]
+               [--brightness [auto|-100..100]] [--contrast [auto|-100..100]]
+               [--grayscale] [--bw] [-r | --recursive | --no-recursive]
 
 ImageConv: image format converter (bmp/jpg/png/webp/tiff/gif/svg/pdf).
 
@@ -210,6 +255,20 @@ options:
   --frames {first,all}  多帧输入处理:first=仅首帧;all=逐帧导出为 <原名>_frameNNN.<ext>
   --svg-scale FLOAT     SVG 栅格化缩放倍数(仅对 SVG 输入生效),正数,默认 1.0
   --pdf-merge           将本次任务全部成功图片按文件名排序合并为单个多页 PDF(仅 -f pdf 时有效)
+  --dpi 1-2400          输出 DPI(1-2400):目标像素=源×目标÷源(LANCZOS 重采样)并按格式写入 DPI
+                        元数据;指定后同格式不再默认跳过
+  --src-dpi 1-2400      源 DPI 覆盖(1-2400);未指定时取源元数据,无元数据按平台兜底(Win/Linux
+                        96、macOS 72)
+  --perspective         扫描矫正:透视校正(检测文档四角并拉正;检测失败则跳过该项)
+  --orient MODE         扫描矫正:方向自动检测(auto)或固定旋转 90/180/270 度
+  --deskew              扫描矫正:倾斜纠偏(检测倾斜角并回正,限 ±20 度,超限跳过该项)
+  --trim                扫描矫正:裁除四周暗边(按暗像素占比逐行/列裁剪)
+  --brightness [auto|-100..100]
+                        扫描矫正:亮度,auto=检测到偏暗/偏亮才保守校正,或手动 -100..100(0=不调整)
+  --contrast [auto|-100..100]
+                        扫描矫正:对比度,auto=检测到低对比才保守校正,或手动 -100..100(0=不调整)
+  --grayscale           扫描矫正:输出 8-bit 灰度图
+  --bw                  扫描矫正:输出 1-bit 黑白图(Otsu 阈值;与 --grayscale 同用时优先)
   -r, --recursive, --no-recursive
                         递归处理子目录(默认开启);--no-recursive 仅处理第一层(批量模式)
 ```
@@ -236,7 +295,7 @@ options:
 | --- | --- |
 | 0 | 全部成功;或全部 skipped;或空扫描计划(failed = 0) |
 | 1 | 部分失败(0 < failed < total;skipped 是"未尝试"而非"失败") |
-| 2 | 参数错误(缺必填参数、`-f` 非法枚举、`-q` 超出 1-100、`--bg` 非 6 位十六进制、`--svg-scale` 非正数、`--pdf-merge` 误用(未配 `-f pdf`)等) |
+| 2 | 参数错误(缺必填参数、`-f` 非法枚举、`-q` 超出 1-100、`--bg` 非 6 位十六进制、`--svg-scale` 非正数、`--pdf-merge` 误用(未配 `-f pdf`)、`--dpi`/`--src-dpi` 超出 1-2400、`--brightness`/`--contrast` 非 auto 且超出 -100..100、`--orient` 非法枚举等) |
 | 3 | 全部失败(failed = total > 0);输入路径不存在;`--report` 写出失败;`--pdf-merge` 合并中途失败(交付物未落地)等致命错误;单文件转换失败 |
 
 批量失败时控制台逐行输出 `失败:<文件>: <原因>`,原因同时写入 JSON 报告的 `reason` 字段。
@@ -285,4 +344,4 @@ python ci_local.py --skip-build # 跳过阶段④(CI 矩阵 job 用于提速;bui
 
 ---
 
-本文档对应 v1.1.0;示例命令在 Windows 11 + Python 3.11(Pillow 11.3.0)实测通过,样例图为运行时临时生成。
+本文档对应 v1.2.0;示例命令在 Windows 11 + Python 3.11(Pillow 11.3.0)实测通过,样例图为运行时临时生成。
