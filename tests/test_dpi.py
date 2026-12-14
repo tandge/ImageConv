@@ -46,16 +46,6 @@ def _platform_default() -> int:
     return 72 if sys.platform == "darwin" else 96
 
 
-def _read_dpi(path: Path) -> float | None:
-    """First DPI component of the file at *path* (None without metadata)."""
-    with Image.open(path) as img:
-        raw = img.info.get("dpi")
-    if raw is None:
-        return None
-    value = raw[0] if isinstance(raw, (tuple, list)) else raw
-    return float(value)
-
-
 def _mediaboxes(data: bytes) -> list[tuple[float, float]]:
     """All ``/MediaBox`` widths/heights in the PDF, in file order."""
     found = re.findall(rb"/MediaBox\s*\[\s*[\d.]+\s+[\d.]+\s+([\d.]+)\s+([\d.]+)\s*\]", data)
