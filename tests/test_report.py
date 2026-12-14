@@ -56,9 +56,20 @@ def test_to_json_is_parseable_with_all_fields(make_mixed_tree, tmp_path):
     assert payload["skipped_count"] == 4
     assert len(payload["records"]) == 7
     for record in payload["records"]:
-        assert set(record) == {"src", "dst", "status", "duration_ms", "out_size", "reason"}
+        # v1.9 (T-024): every record now carries "steps" (None for plain
+        # conversions; the step list only appears with FR-15 switches on).
+        assert set(record) == {
+            "src",
+            "dst",
+            "status",
+            "duration_ms",
+            "out_size",
+            "reason",
+            "steps",
+        }
         assert record["status"] in ("success", "failed", "skipped")
         assert isinstance(record["duration_ms"], int) and record["duration_ms"] >= 0
+        assert record["steps"] is None  # no FR-15 switch enabled -> no step records
     failed = [record for record in payload["records"] if record["status"] == "failed"]
     assert len(failed) == 1
     assert failed[0]["reason"]  # AC-06: failed reason non-empty

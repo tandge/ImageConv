@@ -24,6 +24,13 @@ sections 3/5/6/9):
   ``ensure_ascii=False``, indent 2); without it only the console summary
   (:meth:`BatchReport.summary`) is printed.  A report write failure is
   handled as a FileSystemError (exit 3), never a crash;
+- the eight FR-15 scan switches (T-024: ``--perspective`` / ``--orient`` /
+  ``--deskew`` / ``--trim`` / ``--brightness`` / ``--contrast`` /
+  ``--grayscale`` / ``--bw``) opt into the scanops pipeline in ADR-19
+  order; ``--orient`` takes an enum, ``--brightness``/``--contrast`` take
+  ``auto`` or a -100..100 integer (out of range is a parameter error,
+  exit 2; bare flags mean ``auto``).  All of them are accepted and ignored
+  for SVG byte passthrough and apply per file/frame/page in every flow.
 - stdout/stderr are reconfigured to UTF-8 at entry (ARCHITECTURE.md
   section 9, Windows console).
 
@@ -97,6 +104,27 @@ def _svg_scale(value: str) -> float:
     return number
 
 
+def _tone_value(value: str) -> int | str:
+    """argparse type for ``--brightness``/``--contrast`` (T-024, FR-15).
+
+    ``auto`` (case-insensitive) passes through as the string ``"auto"``;
+    anything else must be an integer in -100..100 (PRD 4.2, ARCHITECTURE
+    section 6 -- out of range is a parameter error, exit 2).  ``0`` is the
+    documented "confirmed no adjustment" value.
+    """
+    if value.strip().lower() == "auto":
+        return "auto"
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"must be 'auto' or an integer in -100..100, got {value!r}"
+        ) from None
+    if not -100 <= number <= 100:
+        raise argparse.ArgumentTypeError(f"must be in -100..100, got {number}")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the imgconv argument parser (PRD 4.2 parameter table)."""
     parser = argparse.ArgumentParser(
@@ -154,6 +182,55 @@ def build_parser() -> argparse.ArgumentParser:
         "--pdf-merge",
         action="store_true",
         help="将本次任务全部成功图片按文件名排序合并为单个多页 PDF(仅 -f pdf 时有效)",
+    )
+    parser.add_argument(
+        "--perspective",
+        action="store_true",
+        help="扫描矫正:透视校正(检测文档四角并拉正;检测失败则跳过该项)",
+    )
+    parser.add_argument(
+        "--orient",
+        choices=("auto", "90", "180", "270"),
+        metavar="MODE",
+        help="扫描矫正:方向自动检测(auto)或固定旋转 90/180/270 度",
+    )
+    parser.add_argument(
+        "--deskew",
+        action="store_true",
+        help="扫描矫正:倾斜纠偏(检测倾斜角并回正,限 ±20 度,超限跳过该项)",
+    )
+    parser.add_argument(
+        "--trim",
+        action="store_true",
+        help="扫描矫正:裁除四周暗边(按暗像素占比逐行/列裁剪)",
+    )
+    parser.add_argument(
+        "--brightness",
+        nargs="?",
+        const="auto",
+        default=None,
+        type=_tone_value,
+        metavar="auto|-100..100",
+        help="扫描矫正:亮度,auto=检测到偏暗/偏亮才保守校正,或手动 -100..100(0=不调整)",
+    )
+    parser.add_argument(
+        "--contrast",
+        nargs="?",
+        const="auto",
+        default=None,
+        type=_tone_value,
+        metavar="auto|-100..100",
+        help="扫描矫正:对比度,auto=检测到低对比才保守校正,或手动 -100..100(0=不调整)",
+    )
+    parser.add_argument(
+        "--grayscale",
+        action="store_true",
+        help="扫描矫正:输出 8-bit 灰度图",
+    )
+    parser.add_argument(
+        "--bw",
+        action="store_true",
+        help="扫描矫正:输出 1-bit 黑白图(Otsu 阈值;与 --grayscale 同用时优先)",
     )
     parser.add_argument(
         "-r",
@@ -279,6 +356,14 @@ def main(argv: list[str] | None = None) -> int:
             frames=args.frames,
             svg_scale=args.svg_scale,
             pdf_merge=args.pdf_merge,
+            perspective=args.perspective,
+            orient=args.orient,
+            deskew=args.deskew,
+            trim=args.trim,
+            brightness=args.brightness,
+            contrast=args.contrast,
+            grayscale=args.grayscale,
+            bw=args.bw,
         )
         if src.is_dir():
             return _run_batch_flow(src, Path(args.output), args.format, opts, args.report)

@@ -84,12 +84,17 @@ class BatchReport:
     def to_json(self) -> str:
         """Serialise the batch outcome to a JSON document (FR-07, ``--report``).
 
-        Per record: src, dst, status, duration_ms, out_size, reason.
-        ``ensure_ascii=False`` keeps non-ASCII filenames readable -- callers
-        must write the text with ``encoding="utf-8"``.  The counts reuse the
-        same properties as :meth:`summary`, so both views stay 同源 (T-012).
-        ``pdf_merge`` states the merged document (path + page count) for a
-        ``--pdf-merge`` run, ``null`` otherwise (PRD FR-12).
+        Per record: src, dst, status, duration_ms, out_size, reason and --
+        when any FR-15 switch was enabled (T-024) -- ``steps``, the scan
+        pipeline's per-file step records (``name`` / ``status`` / ``detail``
+        with the detected rotation angle, skew angle, cropped pixel counts
+        and tone adjustment amounts, PRD FR-15).  ``steps`` is ``null`` for
+        plain conversions.  ``ensure_ascii=False`` keeps non-ASCII filenames
+        readable -- callers must write the text with ``encoding="utf-8"``.
+        The counts reuse the same properties as :meth:`summary`, so both
+        views stay 同源 (T-012).  ``pdf_merge`` states the merged document
+        (path + page count) for a ``--pdf-merge`` run, ``null`` otherwise
+        (PRD FR-12).
         """
         payload = {
             "total": self.total,
@@ -109,6 +114,18 @@ class BatchReport:
                     "duration_ms": record.duration_ms,
                     "out_size": record.out_size,
                     "reason": record.reason,
+                    "steps": (
+                        [
+                            {
+                                "name": step.name,
+                                "status": step.status,
+                                "detail": step.detail,
+                            }
+                            for step in record.steps
+                        ]
+                        if record.steps
+                        else None
+                    ),
                 }
                 for record in self.records
             ],

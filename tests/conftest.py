@@ -9,11 +9,17 @@ from __future__ import annotations
 import random
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from PIL import Image, ImageCms
 
 from imgconv.core.loader import register_heif_opener_once
+
+if TYPE_CHECKING:  # numpy is only needed for the ``np.ndarray`` annotation;
+    # the runtime import stays deferred inside the helpers so the HEIC
+    # encode tests run without a resident numpy (see T-024 delivery notes).
+    import numpy as np
 
 _FORMAT_EXTENSIONS = {
     "BMP": "bmp",
@@ -358,3 +364,228 @@ def make_mixed_tree(tmp_path: Path) -> Callable[..., Path]:
         return base
 
     return _make_mixed_tree
+
+
+# --- scan-pipeline samples (T-024, TEST_PLAN AC-24..29; Pillow + numpy, no binaries)
+
+
+def _document_pixels(width: int, height: int, rng: random.Random) -> np.ndarray:
+    """White page: dark title bar, dark text lines, blank bottom quarter.
+
+    The deliberately asymmetric layout -- ink concentrated in the upper
+    three quarters, a thick title bar above thinner body lines -- is what
+    the orientation detector latches onto; the line structure is what the
+    deskew projection profile locks onto.
+    """
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    page = np.full((height, width), 255, dtype=np.uint8)
+    left = 16 + rng.randrange(12)
+    right = width - 16 - rng.randrange(12)
+    title_top = 14 + rng.randrange(10)
+    title_bottom = title_top + 12 + rng.randrange(8)
+    page[title_top:title_bottom, left:right] = 18
+    y = title_bottom + 16 + rng.randrange(12)
+    while y + 4 < height * 3 // 4:
+        thickness = 2 + rng.randrange(2)
+        line_left = left + rng.randrange(6)
+        line_right = right - rng.randrange(6)
+        page[y : y + thickness, line_left:line_right] = 30
+        y += 13 + rng.randrange(9)
+    return page
+
+
+_ROTATE_TRANSPOSE = {
+    90: Image.Transpose.ROTATE_90,
+    180: Image.Transpose.ROTATE_180,
+    270: Image.Transpose.ROTATE_270,
+}
+
+
+@pytest.fixture
+def make_document_page(tmp_path: Path) -> Callable[..., Path]:
+    """Upright text document saved as a grayscale PNG (AC-25/26 baseline)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0, width: int = 240, height: int = 320) -> Path:
+        rng = random.Random(9000 + seed)
+        arr = _document_pixels(width, height, rng)
+        path = tmp_path / f"doc_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_document_image() -> Callable[..., Image.Image]:
+    """In-memory upright document images (NFR-10 orientation suite)."""
+
+    def _make(seed: int, width: int = 240, height: int = 320) -> Image.Image:
+        rng = random.Random(9000 + seed)
+        return Image.fromarray(_document_pixels(width, height, rng))
+
+    return _make
+
+
+@pytest.fixture
+def make_rotated_document(make_document_page: Callable[..., Path]) -> Callable[..., Path]:
+    """A document page rotated in *pixels* (no EXIF) by 90/180/270 CCW."""
+
+    def _make(degrees: int, seed: int = 0, width: int = 240, height: int = 320) -> Path:
+        upright = make_document_page(seed=seed, width=width, height=height)
+        rotated = Image.open(upright).transpose(_ROTATE_TRANSPOSE[degrees])
+        path = upright.with_name(f"{upright.stem}_rot{degrees}.png")
+        rotated.save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_skewed_document(tmp_path: Path) -> Callable[..., Path]:
+    """Text page tilted CCW by *degrees* on a white surround (AC-26)."""
+    counter = iter(range(1000))
+
+    def _make(degrees: float = 4.5, seed: int = 0, width: int = 240, height: int = 320) -> Path:
+        rng = random.Random(9000 + seed)
+        page = Image.fromarray(_document_pixels(width, height, rng))
+        tilted = page.rotate(degrees, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=255)
+        path = tmp_path / f"skew_{next(counter)}.png"
+        tilted.save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_skewed_scan_page(tmp_path: Path) -> Callable[..., Path]:
+    """Tilted white page with text on a black canvas (AC-29 order sample)."""
+    counter = iter(range(1000))
+
+    def _make(degrees: float = 4.0, seed: int = 0, width: int = 220, height: int = 300) -> Path:
+        rng = random.Random(9000 + seed)
+        page = Image.fromarray(_document_pixels(width, height, rng))
+        tilted = page.rotate(degrees, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=0)
+        path = tmp_path / f"scanpage_{next(counter)}.png"
+        tilted.save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_black_border_page(tmp_path: Path) -> Callable[..., Path]:
+    """White page wrapped in a solid black frame (AC-27)."""
+    counter = iter(range(1000))
+
+    def _make(border: int = 16, seed: int = 0, width: int = 200, height: int = 240) -> Path:
+        rng = random.Random(9000 + seed)
+        inner = _document_pixels(width - 2 * border, height - 2 * border, rng)
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+        canvas = np.zeros((height, width), dtype=np.uint8)
+        canvas[border : height - border, border : width - border] = inner
+        path = tmp_path / f"bordered_{next(counter)}.png"
+        Image.fromarray(canvas).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_dark_page(tmp_path: Path) -> Callable[..., Path]:
+    """Underexposed page: paper darkened to *paper*, text scaled with it (AC-28)."""
+    counter = iter(range(1000))
+
+    def _make(paper: int = 70, seed: int = 0, width: int = 200, height: int = 240) -> Path:
+        rng = random.Random(9000 + seed)
+        arr = _document_pixels(width, height, rng)
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+        dark = np.round(arr * (paper / 255.0)).astype(np.uint8)
+        path = tmp_path / f"dark_{next(counter)}.png"
+        Image.fromarray(dark).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_low_contrast_page(tmp_path: Path) -> Callable[..., Path]:
+    """Flat page whose luminance std stays far below the low-contrast bar (AC-28)."""
+    counter = iter(range(1000))
+
+    def _make(spread: int = 16, seed: int = 0, width: int = 200, height: int = 240) -> Path:
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+        rng = np.random.default_rng(9000 + seed)
+        arr = (128 - spread // 2 + rng.integers(0, spread + 1, size=(height, width))).astype(
+            np.uint8
+        )
+        path = tmp_path / f"flat_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+def _perspective_coeffs(
+    output_quad: list[tuple[float, float]], input_quad: list[tuple[float, float]]
+) -> tuple[float, ...]:
+    """Solve the 8 PIL PERSPECTIVE coefficients mapping output pixels to input.
+
+    PIL's PERSPECTIVE transform computes ``input = (a*x + b*y + c) / (g*x +
+    h*y + 1)`` for each output pixel ``(x, y)``; matching four output-quad
+    corners against four input-quad corners pins the eight unknowns.
+    """
+    rows: list[list[float]] = []
+    rhs: list[float] = []
+    for (x, y), (u, v) in zip(output_quad, input_quad):
+        rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
+        rhs.append(u)
+        rows.append([0, 0, 0, x, y, 1, -v * x, -v * y])
+        rhs.append(v)
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    coeffs, *_ = np.linalg.lstsq(
+        np.array(rows, dtype=float), np.array(rhs, dtype=float), rcond=None
+    )
+    return tuple(float(value) for value in coeffs)
+
+
+@pytest.fixture
+def make_perspective_photo(tmp_path: Path) -> Callable[..., Path]:
+    """Bright document page, perspective-tilted, on a dark surround (AC-24)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0, page: tuple[int, int] = (200, 260)) -> Path:
+        page_w, page_h = page
+        canvas_w, canvas_h = page_w + 80, page_h + 80
+        rng = random.Random(9000 + seed)
+        upright = Image.new("L", (canvas_w, canvas_h), 25)
+        upright.paste(Image.fromarray(_document_pixels(page_w, page_h, rng)), (40, 40))
+        margin = 34
+        target = [
+            (margin + 18, margin),  # top-left, pulled down
+            (margin + page_w - 4, margin - 14),  # top-right, raised
+            (margin + page_w + 10, margin + page_h),  # bottom-right, pushed out
+            (margin - 6, margin + page_h - 6),  # bottom-left, pulled in
+        ]
+        source = [
+            (40, 40),
+            (40 + page_w, 40),
+            (40 + page_w, 40 + page_h),
+            (40, 40 + page_h),
+        ]
+        photo = upright.transform(
+            (canvas_w, canvas_h),
+            Image.Transform.PERSPECTIVE,
+            _perspective_coeffs(target, source),
+            resample=Image.Resampling.BICUBIC,
+        )
+        path = tmp_path / f"persp_{next(counter)}.png"
+        photo.save(path, format="PNG")
+        return path
+
+    return _make
