@@ -10,6 +10,14 @@ SVG targets (T-022, ADR-16) go through ``svgops`` instead: bitmaps are
 wrapped into a container embedding a lossless PNG, while an SVG source
 takes the byte-level ``--force`` passthrough (NFR-09).
 
+T-024 (FR-15, ADR-19) inserts the scanops pipeline between colour
+normalisation and the transparency strategy: six fixed opt-in steps
+(perspective -> orientation -> deskew -> trim -> tone -> grayscale/bw)
+with graceful degradation, alpha-preserving geometry and per-file
+``FileRecord.steps`` records; the transparency strategy moved after it
+(v1.9 section 3 step 5) so geometric corrections operate on the alpha
+channel instead of a pre-flattened image.
+
 With ``opts.frames == "all"`` (T-013) an animated source -- multi-frame GIF,
 multi-page TIFF -- is instead exported frame by frame as
 ``<dst stem>_frame001.<ext>`` (3-digit counter from 001); frames come from
@@ -53,6 +61,7 @@ from imgconv.core.preprocess import (
     normalize_color_mode,
 )
 from imgconv.core.saver import normalize_format, save_image
+from imgconv.core.scanops import ScanStep, apply_scan_pipeline, scan_enabled
 from imgconv.core.svgops import passthrough_svg, rasterize_svg
 
 __all__ = [
@@ -82,6 +91,10 @@ class ConvertOptions:
     (T-007) and skipped per file inside ``run_batch`` (T-009).
     ``pdf_merge`` (T-021) switches the PDF batch flow to one merged
     multi-page document; it is meaningless for any other target format.
+    The eight FR-15 scan switches (T-024, v1.9) feed the scanops pipeline;
+    ``orient`` keeps the CLI spelling (``"auto"/"90"/"180"/"270"``) and
+    ``brightness``/``contrast`` keep ``"auto"`` or a manual ``-100..100``
+    integer exactly as the parser validated them.
     """
 
     quality: int = 85
@@ -93,6 +106,14 @@ class ConvertOptions:
     frames: Literal["first", "all"] = "first"
     svg_scale: float = 1.0
     pdf_merge: bool = False
+    perspective: bool = False
+    orient: str | None = None
+    deskew: bool = False
+    trim: bool = False
+    brightness: int | str | None = None
+    contrast: int | str | None = None
+    grayscale: bool = False
+    bw: bool = False
 
 
 @dataclass
@@ -101,6 +122,9 @@ class FileRecord:
 
     ``out_size`` is the byte size of the written file (0 when nothing was
     written); ``duration_ms`` covers the whole pipeline including failures.
+    ``steps`` (T-024, FR-15) carries the scan-pipeline step records when
+    any FR-15 switch is enabled (``None`` otherwise); with
+    ``--frames all`` it describes frame 001, the record's ``dst``.
     """
 
     src: Path
@@ -109,6 +133,7 @@ class FileRecord:
     reason: str = ""
     duration_ms: int = 0
     out_size: int = 0
+    steps: list[ScanStep] | None = None
 
 
 def _elapsed_ms(started: float) -> int:
@@ -151,29 +176,30 @@ def decode_image(src: Path, opts: ConvertOptions) -> Image.Image:
         raise
 
 
-def _prepare_rgb_page(img: Image.Image, opts: ConvertOptions) -> Image.Image:
-    """EXIF orientation -> colour normalisation -> flatten onto ``opts.bg``.
+def _prepare_rgb_page(img: Image.Image, opts: ConvertOptions) -> tuple[Image.Image, list[ScanStep]]:
+    """EXIF orientation -> colour normalisation -> scan pipeline -> flatten.
 
-    The exact chain ``_save_single_frame`` runs for the flatten targets
-    (JPEG/BMP/PDF); factored out so ``--pdf-merge`` pages and individually
-    saved PDF pages are prepared identically (T-021).
+    The chain every PDF page runs (T-021); the scan pipeline (T-024,
+    section 3 step 4) sits between colour normalisation and the alpha
+    flattening so geometric corrections see the alpha channel (FR-15).
     """
     img = apply_exif_orientation(img)
     img = normalize_color_mode(img)
+    img, steps = apply_scan_pipeline(img, opts)
     if img.mode in ALPHA_MODES:
         img = flatten_alpha(img, opts.bg)
-    return img
+    return img, steps
 
 
-def iter_pdf_pages(src: Path, opts: ConvertOptions) -> Iterator[Image.Image]:
-    """Decode *src* and yield its PDF pages as prepared RGB images (T-021).
+def _iter_prepared_pages(
+    src: Path, opts: ConvertOptions
+) -> Iterator[tuple[Image.Image, list[ScanStep]]]:
+    """Yield ``(page, steps)`` for *src* (internal; ``iter_pdf_pages`` drops steps).
 
     One page per image; an animated source contributes its first frame
     unless ``opts.frames == "all"``, in which case every frame becomes a
-    page in frame order (ARCHITECTURE.md section 3).  Decoding is lazy
-    (the generator body runs on first ``next``), which lets the
-    ``--pdf-merge`` flow validate a batch without keeping images resident
-    and re-decode page by page during the merge (NFR-02).
+    page in frame order.  Decoding is lazy so the ``--pdf-merge`` flow
+    validates without images resident and re-decodes page by page (NFR-02).
     """
     img = decode_image(src, opts)
     if opts.frames == "all" and is_animated(img):
@@ -183,6 +209,18 @@ def iter_pdf_pages(src: Path, opts: ConvertOptions) -> Iterator[Image.Image]:
     if is_animated(img):
         img = extract_first_frame(img)
     yield _prepare_rgb_page(img, opts)
+
+
+def iter_pdf_pages(src: Path, opts: ConvertOptions) -> Iterator[Image.Image]:
+    """Decode *src* and yield its PDF pages as prepared RGB images (T-021).
+
+    Section 4 contract wrapper around :func:`_iter_prepared_pages` (T-024):
+    the scan pipeline runs per page before flattening, the step records
+    are dropped here -- the merge flow keeps them via the internal
+    generator so ``FileRecord.steps`` can report them per source file.
+    """
+    for page, _steps in _iter_prepared_pages(src, opts):
+        yield page
 
 
 def _to_single_gif_frame(img: Image.Image) -> Image.Image:
@@ -197,21 +235,28 @@ def _to_single_gif_frame(img: Image.Image) -> Image.Image:
     return quantize_to_palette(img)
 
 
-def _save_single_frame(img: Image.Image, dst: Path, fmt: str, opts: ConvertOptions) -> None:
+def _save_single_frame(
+    img: Image.Image, dst: Path, fmt: str, opts: ConvertOptions
+) -> list[ScanStep] | None:
     """Run the shared single-frame pipeline for one image (T-013 refactor).
 
-    EXIF orientation -> colour normalisation -> GIF quantisation/transparency
-    or alpha flattening -> parameter-table save.  Used by the classic
-    first-frame path and by every exported frame of ``--frames all``, so both
-    modes share exactly one preprocessing chain.
+    EXIF orientation -> colour normalisation -> scan pipeline (T-024,
+    section 3 step 4: geometry keeps alpha) -> GIF quantisation/transparency
+    or alpha flattening (step 5, the transparency strategy now runs *after*
+    the scan pipeline, FR-15) -> parameter-table save.  Used by the classic
+    first-frame path and by every exported frame of ``--frames all``, so
+    both modes share exactly one preprocessing chain.  Returns the scan
+    step records (``None`` when no FR-15 switch is enabled).
     """
     img = apply_exif_orientation(img)
     img = normalize_color_mode(img)
+    img, steps = apply_scan_pipeline(img, opts)
     if fmt == "GIF":
         img = _to_single_gif_frame(img)
     elif fmt in FLATTEN_TARGETS and img.mode in ALPHA_MODES:
         img = flatten_alpha(img, opts.bg)
     save_image(img, dst, fmt, _save_params(fmt, opts))
+    return steps or None
 
 
 def _export_all_frames(
@@ -230,14 +275,19 @@ def _export_all_frames(
     second frame-walking implementation exists.  ``<stem>`` follows the
     (conflict-resolved) target stem, so a ``_1`` disambiguation suffix from
     T-010 carries over to the whole frame group.  The record's ``dst`` points
-    at frame 001 and ``out_size`` sums every written frame.
+    at frame 001 and ``out_size`` sums every written frame.  The FR-15 scan
+    pipeline (T-024) runs per frame (``--frames all`` 逐帧); ``steps``
+    describes frame 001, matching the record's ``dst``.
     """
     frames = extract_frames(img)
     first_dst = dst.with_name(f"{dst.stem}_frame001{dst.suffix}")
     total_size = 0
+    first_steps: list[ScanStep] | None = None
     for index, frame in enumerate(frames, start=1):
         frame_dst = dst.with_name(f"{dst.stem}_frame{index:03d}{dst.suffix}")
-        _save_single_frame(frame, frame_dst, fmt, opts)
+        steps = _save_single_frame(frame, frame_dst, fmt, opts)
+        if index == 1:
+            first_steps = steps
         total_size += frame_dst.stat().st_size
     return FileRecord(
         src=src,
@@ -245,6 +295,7 @@ def _export_all_frames(
         status="success",
         duration_ms=_elapsed_ms(started),
         out_size=total_size,
+        steps=first_steps,
     )
 
 
@@ -252,7 +303,9 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     """Convert the single image at *src* to *fmt* and write it to *dst*.
 
     Pipeline (ARCHITECTURE.md section 3): safe decode -> EXIF orientation ->
-    colour normalisation -> alpha handling -> parameter-table save.
+    colour normalisation -> scan pipeline (T-024, FR-15; geometry keeps
+    alpha) -> transparency strategy per target (step 5, after the scan
+    pipeline) -> parameter-table save.
 
     - Transparency is flattened onto ``opts.bg`` for alpha-less targets
       (JPEG/BMP/PDF); PNG/WEBP/TIFF keep their alpha channel.  PDF pages are
@@ -289,26 +342,45 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
     src = Path(src)
     dst = Path(dst)
     fmt = normalize_format(fmt)
+    steps: list[ScanStep] | None = None
     try:
         if fmt == "SVG" and detect_format(src) == "SVG":
             # SVG -> SVG (T-022, ADR-16/NFR-09): byte-level passthrough, no
             # rasterise-and-repack.  Only --force reaches this branch -- the
             # CLI (T-007) and batch (T-009) same-format guards reject/skip
             # un-forced attempts first.  A byte copy has no parameters:
-            # svg_scale/quality/lossless/bg cannot participate.
+            # svg_scale/quality/lossless/bg/scan switches cannot participate
+            # (FR-15 accepts and ignores them here, like -q).
             passthrough_svg(src, dst)
         else:
             img = decode_image(src, opts)  # SVG fallback routed inside (ADR-15)
             animated = is_animated(img)  # closed-file safe (re-opens when needed)
             if opts.frames == "all" and animated:
                 return _export_all_frames(img, src, dst, fmt, opts, started)
-            if fmt == "GIF" and (img.format or "").upper() == "GIF":
+            if fmt == "GIF" and (img.format or "").upper() == "GIF" and not scan_enabled(opts):
                 # GIF -> GIF: faithful re-encode, every frame preserved.
                 save_gif(extract_frames(img), dst, save_all=True)
             else:
-                if animated:
-                    img = extract_first_frame(img)
-                _save_single_frame(img, dst, fmt, opts)
+                if fmt == "GIF" and (img.format or "").upper() == "GIF":
+                    # GIF -> GIF with FR-15 switches active (T-024): each
+                    # frame runs the scan pipeline, then the standard GIF
+                    # colour strategy (alpha binarisation + quantisation) --
+                    # the frames stay multi-frame via save_all (ADR-04).
+                    first_steps = None
+                    prepared: list[Image.Image] = []
+                    for index, frame in enumerate(extract_frames(img), start=1):
+                        frame = apply_exif_orientation(frame)
+                        frame = normalize_color_mode(frame)
+                        frame, frame_steps = apply_scan_pipeline(frame, opts)
+                        if index == 1:
+                            first_steps = frame_steps or None
+                        prepared.append(_to_single_gif_frame(frame))
+                    save_gif(prepared, dst, save_all=True)
+                    steps = first_steps
+                else:
+                    if animated:
+                        img = extract_first_frame(img)
+                    steps = _save_single_frame(img, dst, fmt, opts)
     except ImageConvError as exc:
         return FileRecord(
             src=src,
@@ -323,4 +395,5 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
         status="success",
         duration_ms=_elapsed_ms(started),
         out_size=dst.stat().st_size,
+        steps=steps,
     )

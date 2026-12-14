@@ -32,9 +32,9 @@ from pathlib import Path
 from imgconv.core.converter import (
     ConvertOptions,
     FileRecord,
+    _iter_prepared_pages,
     convert_one,
     decode_image,
-    iter_pdf_pages,
 )
 from imgconv.core.errors import FileSystemError, ImageConvError, ParamError
 from imgconv.core.loader import detect_format
@@ -279,20 +279,27 @@ def _run_merge(
         return report
 
     pages = 0
+    # T-024: the FR-15 step records of each source's *first* page are kept
+    # for its success record (FileRecord.steps); later pages of the same
+    # source are not tracked separately -- the merge record is per file.
+    first_page_steps: dict[int, list] = {}
 
     def counting_pages():
         nonlocal pages
-        for src in eligible:
-            for page in iter_pdf_pages(src, opts):
+        for index, src in enumerate(eligible):
+            for page, steps in _iter_prepared_pages(src, opts):
+                if index not in first_page_steps and steps:
+                    first_page_steps[index] = steps
                 pages += 1
                 yield page
 
     merge_pdf(counting_pages(), merged_dst)
     report.pdf_merge = (merged_dst, pages)
     merged_size = merged_dst.stat().st_size
-    for record in report.records:
-        if record.status == "success":
-            record.out_size = merged_size
+    success_records = [record for record in report.records if record.status == "success"]
+    for index, record in enumerate(success_records):
+        record.out_size = merged_size
+        record.steps = first_page_steps.get(index) or None
     return report
 
 
