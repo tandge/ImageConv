@@ -7,7 +7,8 @@ the batch outcome from that one record list (T-012):
 - :meth:`BatchReport.summary` -- console summary: success/failed/skipped
   counts plus one line per failed file (AC-06 "失败文件路径与原因");
 - :meth:`BatchReport.to_json` -- the ``--report`` JSON document: per-file
-  src/dst/status/duration_ms/out_size/reason.
+  src/dst/status/duration_ms/out_size/reason plus the FR-15 step records
+  and the T-025 source-DPI fallback marker (``src_dpi_default``).
 
 Both views derive their numbers from the same count properties, so the
 console output and the JSON report can never disagree (T-012 同源 rule).
@@ -89,8 +90,11 @@ class BatchReport:
         pipeline's per-file step records (``name`` / ``status`` / ``detail``
         with the detected rotation angle, skew angle, cropped pixel counts
         and tone adjustment amounts, PRD FR-15).  ``steps`` is ``null`` for
-        plain conversions.  ``ensure_ascii=False`` keeps non-ASCII filenames
-        readable -- callers must write the text with ``encoding="utf-8"``.
+        plain conversions.  ``src_dpi_default`` (T-025, FR-14) carries the
+        platform fallback DPI when ``--dpi`` ran on a metadata-less source
+        (AC-21: the assumption is reported, not silent; ``null`` otherwise).
+        ``ensure_ascii=False`` keeps non-ASCII filenames readable --
+        callers must write the text with ``encoding="utf-8"``.
         The counts reuse the same properties as :meth:`summary`, so both
         views stay 同源 (T-012).  ``pdf_merge`` states the merged document
         (path + page count) for a ``--pdf-merge`` run, ``null`` otherwise
@@ -126,6 +130,7 @@ class BatchReport:
                         if record.steps
                         else None
                     ),
+                    "src_dpi_default": record.src_dpi_default,
                 }
                 for record in self.records
             ],

@@ -82,6 +82,30 @@ def make_multipage_tiff(tmp_path: Path) -> Callable[..., Path]:
 
 
 @pytest.fixture
+def make_dpi_image(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating an image that carries DPI metadata (T-025, AC-20/21).
+
+    The DPI pair is written through the encoder's save parameters exactly
+    the way a scanner-exported file would carry it; the readback form
+    (PNG stores dots-per-meter, so ``150`` comes back as ``150.0124``) is
+    handled by :func:`imgconv.core.dpiops.resolve_src_dpi`, not by this
+    factory.
+    """
+
+    def _make_dpi_image(
+        fmt: str = "PNG",
+        size: tuple[int, int] = (32, 32),
+        dpi: tuple[float, float] = (300.0, 300.0),
+        color: tuple[int, ...] = (12, 34, 56),
+    ) -> Path:
+        path = tmp_path / f"dpi_sample_{fmt.lower()}.{_FORMAT_EXTENSIONS[fmt]}"
+        Image.new("RGB", size, color).save(path, format=fmt, dpi=dpi)
+        return path
+
+    return _make_dpi_image
+
+
+@pytest.fixture
 def make_corrupt_image(tmp_path: Path) -> Callable[..., Path]:
     """Factory creating a fake JPG made of random bytes (TEST_PLAN AC-06).
 

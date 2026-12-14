@@ -58,6 +58,8 @@ def test_to_json_is_parseable_with_all_fields(make_mixed_tree, tmp_path):
     for record in payload["records"]:
         # v1.9 (T-024): every record now carries "steps" (None for plain
         # conversions; the step list only appears with FR-15 switches on).
+        # v1.9 (T-025): "src_dpi_default" (None without --dpi; the platform
+        # fallback DPI when --dpi ran on a metadata-less source, AC-21).
         assert set(record) == {
             "src",
             "dst",
@@ -66,10 +68,12 @@ def test_to_json_is_parseable_with_all_fields(make_mixed_tree, tmp_path):
             "out_size",
             "reason",
             "steps",
+            "src_dpi_default",
         }
         assert record["status"] in ("success", "failed", "skipped")
         assert isinstance(record["duration_ms"], int) and record["duration_ms"] >= 0
         assert record["steps"] is None  # no FR-15 switch enabled -> no step records
+        assert record["src_dpi_default"] is None  # no --dpi -> no fallback marker
     failed = [record for record in payload["records"] if record["status"] == "failed"]
     assert len(failed) == 1
     assert failed[0]["reason"]  # AC-06: failed reason non-empty
