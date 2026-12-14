@@ -226,8 +226,10 @@ def _run_merge(
        kept resident.  Non-eligible files are ``skipped``.
     2. merge -- the successful sources, in scan order (``scan_files``
        sorts by path, i.e. filename string order, never directory
-       enumeration order), stream through :func:`iter_pdf_pages` into
-       :func:`merge_pdf` one page at a time.
+       enumeration order), stream through the steps-carrying internal page
+       generator (:func:`_iter_prepared_pages`, T-024) into :func:`merge_pdf`
+       one page at a time, so each source keeps its first page's scan step
+       records.
 
     Output is a single merged PDF; no per-file PDFs are written.  Success
     records point at the merged document (``out_size`` = its size after the

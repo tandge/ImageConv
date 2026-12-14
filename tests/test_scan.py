@@ -20,7 +20,7 @@ from PIL import Image
 
 from imgconv.cli.main import main
 from imgconv.core.batch import run_batch
-from imgconv.core.converter import ConvertOptions, convert_one
+from imgconv.core.converter import ConvertOptions, convert_one, iter_pdf_pages
 from imgconv.core.scanops import (
     ScanStep,
     _detect_skew_angle,
@@ -569,6 +569,13 @@ def test_batch_records_steps_per_file(make_mixed_tree, tmp_path):
             assert record.steps[-1].status == "applied"
         else:
             assert record.steps is None  # never converted: no step records
+
+
+def test_iter_pdf_pages_yields_prepared_pages(make_document_page):
+    """Section 4 contract wrapper: scan-pipeline pages, step records dropped."""
+    pages = list(iter_pdf_pages(make_document_page(seed=17), ConvertOptions(grayscale=True)))
+    assert len(pages) == 1
+    assert pages[0].mode == "L"  # the scan pipeline ran; the steps are not yielded
 
 
 def test_frames_all_runs_scan_pipeline_per_frame(make_animated_gif, tmp_path):
