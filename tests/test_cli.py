@@ -57,6 +57,9 @@ def test_help_documents_every_parameter(capsys):
         "--frames",
         "--svg-scale",
         "--pdf-merge",
+        "--ocr",
+        "--ocr-lang",
+        "--ocr-model-dir",
         "--version",
     ):
         assert token in out, f"missing {token} in --help"
@@ -332,3 +335,14 @@ def test_reconfigure_stdio_tolerates_broken_streams(monkeypatch):
     monkeypatch.setattr(sys, "stdout", Frozen())
     monkeypatch.setattr(sys, "stderr", Frozen())
     _reconfigure_stdio()  # must not raise
+
+
+def test_help_documents_m6_ocr_parameters_and_constraints(capsys):
+    # T-028 / FR-16 (ARCHITECTURE v1.10 section 6): --ocr requires -f pdf
+    # (else exit 2); --ocr-lang is restricted to ch/en; without --ocr the
+    # language/model-dir flags are accepted and ignored.
+    main(["--help"])
+    out = capsys.readouterr().out
+    assert "仅 -f pdf 时有效" in out and "ch" in out and "en" in out
+    assert main(["-i", "x.png", "-o", "o", "-f", "png", "--ocr"]) == 2
+    assert main(["-i", "x.png", "-o", "o", "-f", "pdf", "--ocr-lang", "de"]) == 2

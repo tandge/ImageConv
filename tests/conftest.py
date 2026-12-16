@@ -6,7 +6,9 @@ Factories are bound to ``tmp_path`` so every test gets isolated files.
 
 from __future__ import annotations
 
+import os
 import random
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -610,6 +612,113 @@ def make_perspective_photo(tmp_path: Path) -> Callable[..., Path]:
         )
         path = tmp_path / f"persp_{next(counter)}.png"
         photo.save(path, format="PNG")
+        return path
+
+    return _make
+
+
+# --- OCR double-layer PDF samples (T-028, FR-16, AC-30/31; runtime only) ----------
+
+
+def _find_system_font(cjk: bool = False) -> str | None:
+    """Locate a system TTF/TTC for runtime OCR sample rendering (no binaries)."""
+    override = os.environ.get("IMGCONV_TEST_FONT")
+    candidates: list[str] = [override] if override else []
+    if sys.platform == "win32":
+        windir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        if cjk:
+            candidates += [
+                str(windir / "msyh.ttc"),
+                str(windir / "simhei.ttf"),
+                str(windir / "simsun.ttc"),
+                str(windir / "NotoSansSC-VF.ttf"),
+            ]
+        candidates.append(str(windir / "arial.ttf"))
+    elif sys.platform == "darwin":
+        if cjk:
+            candidates += [
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            ]
+        candidates += [
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    else:
+        if cjk:
+            candidates += [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/arphic/uming.ttc",
+            ]
+        candidates += [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+    return next((path for path in candidates if Path(path).is_file()), None)
+
+
+@pytest.fixture
+def make_ocr_document(tmp_path: Path) -> Callable[..., tuple[Path, list[str]]]:
+    """Crisp text page for OCR tests; returns ``(path, expected_key_snippets)``.
+
+    Draws a Chinese + English mixed document when a CJK-capable system font
+    is present, otherwise an English document (ASCII snippets still exercise
+    the OCR pipeline on any platform).  Pass ``with_cjk=False`` to force an
+    ASCII-only page (e.g. for ``--ocr-lang en`` or Helvetica-only checks).
+    """
+    counter = iter(range(1000))
+
+    def _make(size: tuple[int, int] = (900, 260), with_cjk: bool = True) -> tuple[Path, list[str]]:
+        from PIL import ImageDraw, ImageFont
+
+        cjk_font = _find_system_font(cjk=True) if with_cjk else None
+        latin_font = _find_system_font(cjk=False)
+        if cjk_font is not None:
+            font = ImageFont.truetype(cjk_font, 36)
+            lines = [
+                "ImageConv OCR 中文识别测试",
+                "Invoice 2026-12-16 Total 1234.56",
+                "冰宁科技 Bingning Technology",
+            ]
+            snippets = ["ImageConv", "中文识别测试", "Invoice", "1234.56", "冰宁科技"]
+        else:
+            font_path = latin_font or cjk_font
+            font = (
+                ImageFont.truetype(font_path, 32)
+                if font_path is not None
+                else ImageFont.load_default()
+            )
+            lines = [
+                "ImageConv OCR Sample Document",
+                "Invoice 2026-12-16 Total 1234.56",
+                "Bingning Technology Co Ltd",
+            ]
+            snippets = ["ImageConv", "Invoice", "1234.56", "Bingning"]
+        img = Image.new("RGB", size, (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        for index, line in enumerate(lines):
+            draw.text((40, 30 + index * 70), line, font=font, fill=(0, 0, 0))
+        path = tmp_path / f"ocr_doc_{next(counter)}.png"
+        img.save(path, format="PNG")
+        return path, snippets
+
+    return _make
+
+
+@pytest.fixture
+def make_solid_image(tmp_path: Path) -> Callable[..., Path]:
+    """Solid-colour image (default white) that yields no OCR text (AC-31)."""
+    counter = iter(range(1000))
+
+    def _make(
+        size: tuple[int, int] = (120, 80),
+        color: tuple[int, int, int] = (255, 255, 255),
+        fmt: str = "PNG",
+    ) -> Path:
+        path = tmp_path / f"solid_{next(counter)}.{_FORMAT_EXTENSIONS[fmt]}"
+        Image.new("RGB", size, color).save(path, format=fmt)
         return path
 
     return _make

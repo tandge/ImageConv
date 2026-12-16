@@ -60,6 +60,7 @@ def test_to_json_is_parseable_with_all_fields(make_mixed_tree, tmp_path):
         # conversions; the step list only appears with FR-15 switches on).
         # v1.9 (T-025): "src_dpi_default" (None without --dpi; the platform
         # fallback DPI when --dpi ran on a metadata-less source, AC-21).
+        # v1.10 (T-028): "ocr_status" / "ocr_chars" (None / 0 without --ocr).
         assert set(record) == {
             "src",
             "dst",
@@ -69,11 +70,14 @@ def test_to_json_is_parseable_with_all_fields(make_mixed_tree, tmp_path):
             "reason",
             "steps",
             "src_dpi_default",
+            "ocr_status",
+            "ocr_chars",
         }
         assert record["status"] in ("success", "failed", "skipped")
         assert isinstance(record["duration_ms"], int) and record["duration_ms"] >= 0
         assert record["steps"] is None  # no FR-15 switch enabled -> no step records
         assert record["src_dpi_default"] is None  # no --dpi -> no fallback marker
+        assert record["ocr_status"] is None and record["ocr_chars"] == 0  # no --ocr
     failed = [record for record in payload["records"] if record["status"] == "failed"]
     assert len(failed) == 1
     assert failed[0]["reason"]  # AC-06: failed reason non-empty
@@ -165,3 +169,49 @@ def test_cli_report_write_failure_exits_3_without_crash(make_image, tmp_path, ca
         == 3
     )
     assert "no_such_dir" in capsys.readouterr().err
+
+
+# --- OCR report fields (T-028, FR-16) ----------------------------------------------
+
+
+def test_ocr_summary_and_json_share_record_outcomes():
+    report = BatchReport(
+        records=[
+            FileRecord(
+                src=Path("a.png"),
+                dst=Path("o/a.pdf"),
+                status="success",
+                ocr_status="applied",
+                ocr_chars=12,
+            ),
+            FileRecord(
+                src=Path("b.png"),
+                dst=Path("o/b.pdf"),
+                status="success",
+                ocr_status="ocr-empty",
+                ocr_chars=0,
+            ),
+            FileRecord(
+                src=Path("c.png"),
+                dst=Path("o/c.pdf"),
+                status="failed",
+                reason="c: OCR model missing",
+                ocr_status="failed",
+            ),
+        ]
+    )
+    summary = report.summary()
+    assert "OCR 文字层:applied 1 / ocr-empty 1 / failed 1(共 12 字符)" in summary
+    payload = json.loads(report.to_json())
+    assert [(r["ocr_status"], r["ocr_chars"]) for r in payload["records"]] == [
+        ("applied", 12),
+        ("ocr-empty", 0),
+        ("failed", 0),
+    ]
+
+
+def test_non_ocr_summary_has_no_ocr_line():
+    report = BatchReport(
+        records=[FileRecord(src=Path("a.png"), dst=Path("o/a.pdf"), status="success")]
+    )
+    assert "OCR" not in report.summary()

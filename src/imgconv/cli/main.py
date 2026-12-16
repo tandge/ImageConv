@@ -43,6 +43,13 @@ sections 3/5/6/9):
   the same-format default skip (ADR-11 v1.5 exception, AC-23); for the
   SVG byte passthrough it is accepted and ignored like every other
   parameter.
+- ``--ocr`` / ``--ocr-lang`` / ``--ocr-model-dir`` (T-028, FR-16/ADR-22):
+  ``-f pdf --ocr`` recognises the final raster after scan + flatten + DPI
+  resample and appends an invisible ``3 Tr`` text layer (works with
+  ``--pdf-merge`` via cached PNG snapshots); ``--ocr`` with any other
+  target or an unknown ``--ocr-lang`` is a parameter error (exit 2);
+  ``--ocr-lang`` / ``--ocr-model-dir`` without ``--ocr`` are accepted and
+  ignored.  Empty recognition succeeds with ``ocr_status="ocr-empty"``.
 - stdout/stderr are reconfigured to UTF-8 at entry (ARCHITECTURE.md
   section 9, Windows console).
 
@@ -210,6 +217,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--pdf-merge",
         action="store_true",
         help="将本次任务全部成功图片按文件名排序合并为单个多页 PDF(仅 -f pdf 时有效)",
+    )
+    parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help="输出原图+不可见可搜索文字层的双层 PDF(仅 -f pdf 时有效,FR-16)",
+    )
+    parser.add_argument(
+        "--ocr-lang",
+        choices=("ch", "en"),
+        default="ch",
+        help="OCR 识别语言:ch=中英文(默认),en=英文;未加 --ocr 时接受但不生效",
+    )
+    parser.add_argument(
+        "--ocr-model-dir",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="本地离线 OCR 模型目录(det.onnx/cls.onnx/rec.onnx/dict.txt);缺省用用户缓存",
     )
     parser.add_argument(
         "--dpi",
@@ -388,6 +413,9 @@ def main(argv: list[str] | None = None) -> int:
             # PRD 4.2 parameter constraint (ARCHITECTURE section 6): usage
             # error, exit 2 -- validated before either flow is dispatched.
             parser.error("--pdf-merge requires -f pdf")
+        if args.ocr and args.format != "pdf":
+            # FR-16 / AC-31 (T-028): same pre-dispatch usage-error rule.
+            parser.error("--ocr requires -f pdf")
         src = Path(args.input)
         opts = ConvertOptions(
             quality=args.quality,
@@ -409,6 +437,9 @@ def main(argv: list[str] | None = None) -> int:
             contrast=args.contrast,
             grayscale=args.grayscale,
             bw=args.bw,
+            ocr=args.ocr,
+            ocr_lang=args.ocr_lang,
+            ocr_model_dir=args.ocr_model_dir,
         )
         if src.is_dir():
             return _run_batch_flow(src, Path(args.output), args.format, opts, args.report)
