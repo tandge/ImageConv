@@ -4,7 +4,7 @@ Exit-code / handling mapping consumed by the CLI layer:
 
 - ``ParamError`` -> exit code 2
 - ``UnsupportedFormatError`` -> the file is skipped
-- ``DecodeError`` / ``EncodeError`` -> the file is marked failed
+- ``DecodeError`` / ``EncodeError`` / ``OcrError`` -> the file is marked failed
 - ``FileSystemError`` -> the file is marked failed
 
 Every error carries the offending file path (when applicable) and a
@@ -22,6 +22,7 @@ __all__ = [
     "DecodeError",
     "EncodeError",
     "FileSystemError",
+    "OcrError",
 ]
 
 
@@ -65,3 +66,11 @@ class EncodeError(ImageConvError):
 
 class FileSystemError(ImageConvError):
     """The file cannot be read or written (the file is marked failed)."""
+
+
+class OcrError(ImageConvError):
+    """OCR model missing/corrupt, download failed, or inference error (FR-16).
+
+    Mapped to per-file ``failed`` by the CLI/batch layer (ARCHITECTURE.md
+    section 6, ADR-21): an OCR failure never aborts the rest of a batch.
+    """
