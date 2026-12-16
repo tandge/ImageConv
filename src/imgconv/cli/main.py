@@ -50,8 +50,13 @@ sections 3/5/6/9):
   target or an unknown ``--ocr-lang`` is a parameter error (exit 2);
   ``--ocr-lang`` / ``--ocr-model-dir`` without ``--ocr`` are accepted and
   ignored.  Empty recognition succeeds with ``ocr_status="ocr-empty"``.
-- stdout/stderr are reconfigured to UTF-8 at entry (ARCHITECTURE.md
-  section 9, Windows console).
+- FR-17 / ADR-23 (T-029): after parameter/constraint validation and before
+  dispatching either flow, ``convert`` prints :data:`COPYRIGHT_NOTICE` once
+  to stderr (stdout summaries and ``--report`` JSON stay machine-clean);
+  ``--version`` prints the version line plus the notice to stdout, and
+  ``--help`` renders it verbatim as the parser epilog (stdout).
+- stdout/stderr are reconfigured to UTF-8 at entry, before
+  :func:`build_parser` (ARCHITECTURE.md section 9, Windows console).
 
 The CLI layer only composes core building blocks (ADR-01): argument parsing
 and exit-code mapping live here, all conversion work happens in core.
@@ -63,7 +68,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from imgconv import __version__
+from imgconv import COPYRIGHT_NOTICE, __version__
 from imgconv.core.batch import run_batch
 from imgconv.core.converter import ConvertOptions, convert_one
 from imgconv.core.errors import FileSystemError, ImageConvError
@@ -165,6 +170,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="imgconv",
         description="ImageConv: image format converter (bmp/jpg/png/webp/tiff/gif/svg/pdf).",
+        epilog=COPYRIGHT_NOTICE,
+        # FR-17 / AC-32 (T-029): keep the epilog verbatim on one line instead
+        # of letting the default 80-column formatter wrap the notice.
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="store_true", help="show version and exit")
     parser.add_argument("-i", "--input", help="输入图片文件或目录(必填;目录走批量模式)")
@@ -391,12 +400,15 @@ def main(argv: list[str] | None = None) -> int:
     ``FileRecord``.  ``--report`` (T-012) writes the JSON report for both
     flows (a single file yields a one-record report).
     """
+    # FR-17 (T-029): UTF-8 stdio must be configured before build_parser() so
+    # Chinese help/copyright text never garbles on the Windows console.
     _reconfigure_stdio()
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
         if args.version:
             print(__version__)
+            print(COPYRIGHT_NOTICE)
             return EXIT_SUCCESS
         missing = [
             flag
@@ -416,6 +428,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.ocr and args.format != "pdf":
             # FR-16 / AC-31 (T-028): same pre-dispatch usage-error rule.
             parser.error("--ocr requires -f pdf")
+        # FR-17 / ADR-23 (T-029): print once to stderr after parameter and
+        # format-constraint validation, before either flow is dispatched.
+        print(COPYRIGHT_NOTICE, file=sys.stderr)
         src = Path(args.input)
         opts = ConvertOptions(
             quality=args.quality,
