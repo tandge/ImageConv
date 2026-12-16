@@ -68,7 +68,10 @@ class BatchReport:
         (``"<path>: <reason>"``, see ``convert_one``), so AC-06's
         "失败文件路径与原因" holds by construction.  A ``--pdf-merge`` run
         adds one line stating the merged document's path and page count
-        (PRD FR-12 / ADR-17).
+        (PRD FR-12 / ADR-17).  When any record carries an OCR outcome
+        (``--ocr``, T-028/FR-16), one same-source line tallies
+        ``applied`` / ``ocr-empty`` / ``failed`` and total recognised
+        characters; without ``--ocr`` the output is unchanged.
         """
         lines = [
             f"批量完成:成功 {self.success_count} / 失败 {self.failed_count}"
@@ -77,6 +80,16 @@ class BatchReport:
         if self.pdf_merge is not None:
             merged_dst, pages = self.pdf_merge
             lines.append(f"合并输出:{merged_dst}({pages} 页)")
+        ocr_records = [record for record in self.records if record.ocr_status is not None]
+        if ocr_records:
+            applied = sum(1 for record in ocr_records if record.ocr_status == "applied")
+            empty = sum(1 for record in ocr_records if record.ocr_status == "ocr-empty")
+            failed = sum(1 for record in ocr_records if record.ocr_status == "failed")
+            chars = sum(record.ocr_chars for record in ocr_records)
+            lines.append(
+                f"OCR 文字层:applied {applied} / ocr-empty {empty}"
+                f" / failed {failed}(共 {chars} 字符)"
+            )
         for record in self.records:
             if record.status == "failed":
                 lines.append(f"失败:{record.reason}")
@@ -98,7 +111,10 @@ class BatchReport:
         The counts reuse the same properties as :meth:`summary`, so both
         views stay 同源 (T-012).  ``pdf_merge`` states the merged document
         (path + page count) for a ``--pdf-merge`` run, ``null`` otherwise
-        (PRD FR-12).
+        (PRD FR-12).  ``ocr_status`` (``"applied"`` / ``"ocr-empty"`` /
+        ``"failed"`` or ``null`` without ``--ocr``) and ``ocr_chars``
+        (``0`` when nothing was recognised) record the per-file FR-16 OCR
+        outcome (T-028).
         """
         payload = {
             "total": self.total,
@@ -131,6 +147,8 @@ class BatchReport:
                         else None
                     ),
                     "src_dpi_default": record.src_dpi_default,
+                    "ocr_status": record.ocr_status,
+                    "ocr_chars": record.ocr_chars,
                 }
                 for record in self.records
             ],

@@ -56,7 +56,7 @@ from typing import Any, Literal
 from PIL import Image
 
 from imgconv.core.dpiops import resample_to_dpi, resolve_src_dpi
-from imgconv.core.errors import DecodeError, ImageConvError
+from imgconv.core.errors import DecodeError, ImageConvError, ParamError
 from imgconv.core.gifops import (
     apply_gif_transparency,
     extract_first_frame,
@@ -66,6 +66,8 @@ from imgconv.core.gifops import (
     save_gif,
 )
 from imgconv.core.loader import detect_format, load_image
+from imgconv.core.ocrops import get_ocr_engine
+from imgconv.core.pdflayer import add_invisible_text_layer
 from imgconv.core.preprocess import (
     ALPHA_MODES,
     apply_exif_orientation,
@@ -110,6 +112,9 @@ class ConvertOptions:
     (T-025, v1.9) are the FR-14 target/source DPI: positive integers in
     1..2400 as the CLI validated them; ``dpi`` is ``None`` (no DPI step)
     unless explicitly set, and ``src_dpi`` overrides the source's metadata.
+    ``ocr`` / ``ocr_lang`` / ``ocr_model_dir`` (T-028, FR-16/ADR-22) add an
+    invisible text layer to PDF output only (``--ocr`` with any other target
+    raises :class:`ParamError`).
     """
 
     quality: int = 85
@@ -131,6 +136,9 @@ class ConvertOptions:
     contrast: int | str | None = None
     grayscale: bool = False
     bw: bool = False
+    ocr: bool = False
+    ocr_lang: str = "ch"
+    ocr_model_dir: Path | None = None
 
 
 @dataclass
@@ -146,6 +154,9 @@ class FileRecord:
     ``--dpi`` ran and the source's DPI came from the fallback instead of
     metadata or ``--src-dpi`` -- the report states the assumed value
     instead of silently baking it in (ADR-18; ``None`` otherwise).
+    ``ocr_status`` / ``ocr_chars`` (T-028, FR-16) record the OCR outcome
+    (``"applied"`` / ``"ocr-empty"`` / ``"failed"`` and the recognised
+    character count; ``None`` / ``0`` when ``--ocr`` was not enabled).
     """
 
     src: Path
@@ -156,6 +167,8 @@ class FileRecord:
     out_size: int = 0
     steps: list[ScanStep] | None = None
     src_dpi_default: int | None = None
+    ocr_status: Literal["applied", "ocr-empty", "failed"] | None = None
+    ocr_chars: int = 0
 
 
 def _elapsed_ms(started: float) -> int:
@@ -301,23 +314,43 @@ def _apply_dpi_step(img: Image.Image, opts: ConvertOptions, src_dpi: int | None)
     return resample_to_dpi(img, src_dpi, opts.dpi)
 
 
+def _run_pdf_ocr(
+    img: Image.Image, dst: Path, opts: ConvertOptions
+) -> tuple[Literal["applied", "ocr-empty"], int]:
+    """Section 3 step 7 (T-028, FR-16/ADR-22): OCR the final raster + overlay.
+
+    *img* is the exact post-scan, post-alpha-flattening, post-DPI-resample
+    raster embedded into the Pillow PDF page, so the recognised pixel
+    coordinates map 1:1 onto the image layer.  An empty result writes a
+    valid empty text layer and reports ``"ocr-empty"`` (never a failure).
+    """
+    engine = get_ocr_engine(opts.ocr_lang, opts.ocr_model_dir)
+    boxes = engine.recognize(img)
+    dpi = float(opts.dpi) if opts.dpi is not None else 72.0
+    page_size_pt = (img.width * 72.0 / dpi, img.height * 72.0 / dpi)
+    add_invisible_text_layer(dst, page_size_pt, boxes, (img.width, img.height))
+    return ("applied" if boxes else "ocr-empty"), sum(len(box.text) for box in boxes)
+
+
 def _save_single_frame(
     img: Image.Image, dst: Path, fmt: str, opts: ConvertOptions, src_dpi: int | None = None
-) -> list[ScanStep] | None:
+) -> tuple[list[ScanStep] | None, Literal["applied", "ocr-empty"] | None, int]:
     """Run the shared single-frame pipeline for one image (T-013 refactor).
 
     EXIF orientation -> colour normalisation -> scan pipeline (T-024,
     section 3 step 4: geometry keeps alpha) -> transparency strategy (step
     5: flatten for JPEG/BMP/PDF, kept alpha otherwise) -> DPI resample
-    (step 6, T-025: the last interpolation) -> GIF quantisation / save.
+    (step 6, T-025: the last interpolation) -> GIF quantisation / save ->
+    invisible OCR text layer for PDF (step 7, T-028: ``--ocr`` only).
     For a GIF target the DPI step runs *before* the colour strategy: the
     alpha binarisation and the palette derivation both see the final
     pixels (``基于最终像素派生调色板``, ADR-18).  Used by the classic
     first-frame path and by every exported frame of ``--frames all``, so
     both modes share exactly one preprocessing chain.  *src_dpi* is the
     caller's pre-resolved source DPI (``--frames all`` frames share the
-    source file's value).  Returns the scan step records (``None`` when
-    no FR-15 switch is enabled).
+    source file's value).  Returns ``(steps, ocr_status, ocr_chars)`` --
+    the FR-15 step records (``None`` when no FR-15 switch is enabled) and
+    the FR-16 OCR outcome (``None`` / ``0`` without ``--ocr``).
     """
     img = apply_exif_orientation(img)
     img = normalize_color_mode(img)
@@ -330,7 +363,11 @@ def _save_single_frame(
             img = flatten_alpha(img, opts.bg)
         img = _apply_dpi_step(img, opts, src_dpi)
     save_image(img, dst, fmt, _save_params(fmt, opts))
-    return steps or None
+    ocr_status: Literal["applied", "ocr-empty"] | None = None
+    ocr_chars = 0
+    if opts.ocr and fmt == "PDF":
+        ocr_status, ocr_chars = _run_pdf_ocr(img, dst, opts)
+    return steps or None, ocr_status, ocr_chars
 
 
 def _export_all_frames(
@@ -354,17 +391,24 @@ def _export_all_frames(
     pipeline (T-024) runs per frame (``--frames all`` 逐帧); ``steps``
     describes frame 001, matching the record's ``dst``.  The DPI step
     (T-025) also applies per frame, every frame sharing the source file's
-    resolved *src_dpi*.
+    resolved *src_dpi*; with ``--ocr -f pdf`` (T-028) each exported frame
+    PDF gets its own invisible text layer (frame 001's outcome is reported).
     """
     frames = extract_frames(img)
     first_dst = dst.with_name(f"{dst.stem}_frame001{dst.suffix}")
     total_size = 0
     first_steps: list[ScanStep] | None = None
+    ocr_status: Literal["applied", "ocr-empty"] | None = None
+    ocr_chars = 0
     for index, frame in enumerate(frames, start=1):
         frame_dst = dst.with_name(f"{dst.stem}_frame{index:03d}{dst.suffix}")
-        steps = _save_single_frame(frame, frame_dst, fmt, opts, src_dpi)
+        steps, frame_ocr_status, frame_ocr_chars = _save_single_frame(
+            frame, frame_dst, fmt, opts, src_dpi
+        )
         if index == 1:
             first_steps = steps
+            ocr_status = frame_ocr_status
+            ocr_chars = frame_ocr_chars
         total_size += frame_dst.stat().st_size
     return FileRecord(
         src=src,
@@ -373,6 +417,8 @@ def _export_all_frames(
         duration_ms=_elapsed_ms(started),
         out_size=total_size,
         steps=first_steps,
+        ocr_status=ocr_status,
+        ocr_chars=ocr_chars,
     )
 
 
@@ -424,15 +470,28 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
       multi-page TIFF) is exported frame by frame as ``<stem>_frameNNN.<ext>``
       via :func:`_export_all_frames`; a static source converts normally,
       identical to ``frames="first"``.
+    - ``opts.ocr`` (T-028, FR-16/ADR-22): valid only for PDF targets (any
+      other target raises ``ParamError`` as the core usage-error guard).
+      After the scan pipeline, alpha flattening and DPI resample, the final
+      raster is recognised once via the shared ``OcrEngine`` and an
+      invisible ``3 Tr`` text layer is incrementally appended to the PDF;
+      empty recognition succeeds with ``ocr_status="ocr-empty"`` while
+      model/inference errors (``OcrError``) become a failed ``FileRecord``.
+      Without ``--ocr`` the PDF path is byte-identical to the FR-12 baseline.
 
     Never raises for conversion errors: any ``ImageConvError`` becomes
-    ``FileRecord(status="failed")`` with ``str(exc)`` as the reason.
+    ``FileRecord(status="failed")`` with ``str(exc)`` as the reason (except
+    the ``ParamError`` usage guard above).
     """
     started = time.perf_counter()
     src = Path(src)
     dst = Path(dst)
     fmt = normalize_format(fmt)
+    if opts.ocr and fmt != "PDF":
+        raise ParamError(dst, "--ocr requires -f pdf")
     steps: list[ScanStep] | None = None
+    ocr_status: Literal["applied", "ocr-empty"] | None = None
+    ocr_chars = 0
     src_dpi: int | None = None
     src_dpi_default: int | None = None
     try:
@@ -490,7 +549,7 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
                 else:
                     if animated:
                         img = extract_first_frame(img)
-                    steps = _save_single_frame(img, dst, fmt, opts, src_dpi)
+                    steps, ocr_status, ocr_chars = _save_single_frame(img, dst, fmt, opts, src_dpi)
     except ImageConvError as exc:
         return FileRecord(
             src=src,
@@ -498,6 +557,7 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
             status="failed",
             reason=str(exc),
             duration_ms=_elapsed_ms(started),
+            ocr_status="failed" if opts.ocr else None,
         )
     return FileRecord(
         src=src,
@@ -507,4 +567,6 @@ def convert_one(src: Path, dst: Path, fmt: str, opts: ConvertOptions) -> FileRec
         out_size=dst.stat().st_size,
         steps=steps,
         src_dpi_default=src_dpi_default,
+        ocr_status=ocr_status,
+        ocr_chars=ocr_chars,
     )

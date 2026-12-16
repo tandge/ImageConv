@@ -28,8 +28,12 @@ abort the batch (NFR-05).
 from __future__ import annotations
 
 import re
+import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+
+from PIL import Image
 
 from imgconv.core.converter import (
     ConvertOptions,
@@ -41,6 +45,8 @@ from imgconv.core.converter import (
 from imgconv.core.dpiops import resolve_src_dpi
 from imgconv.core.errors import FileSystemError, ImageConvError, ParamError
 from imgconv.core.loader import detect_format
+from imgconv.core.ocrops import TextBox, get_ocr_engine
+from imgconv.core.pdflayer import add_invisible_text_layer
 from imgconv.core.pdfops import merge_pdf
 from imgconv.core.report import BatchReport
 from imgconv.core.saver import normalize_format
@@ -192,13 +198,20 @@ def _process_file(
         dst = resolve_conflict(dst, opts.overwrite)
         return convert_one(src, dst, fmt, opts)
     except ImageConvError as exc:
-        return FileRecord(src=src, dst=dst, status="failed", reason=str(exc))
+        return FileRecord(
+            src=src,
+            dst=dst,
+            status="failed",
+            reason=str(exc),
+            ocr_status="failed" if opts.ocr else None,
+        )
     except Exception as exc:  # ADR-02: unexpected errors are isolated per file too
         return FileRecord(
             src=src,
             dst=dst,
             status="failed",
             reason=f"unexpected error while processing {src}: {exc!r}",
+            ocr_status="failed" if opts.ocr else None,
         )
 
 
@@ -252,6 +265,8 @@ def _run_merge(
     report = BatchReport()
     input_root = input_path if input_path.is_dir() else input_path.parent
     merged_dst = _merge_output_path(input_path, output_dir, opts)
+    if opts.ocr:
+        return _run_ocr_merge(input_path, input_root, output_dir, merged_dst, opts, report)
     eligible: list[Path] = []  # decode-validated sources, scan order = filename sort
     for src in scan_files(input_path, opts.recursive):
         started = time.perf_counter()
@@ -321,6 +336,135 @@ def _run_merge(
     return report
 
 
+@dataclass
+class _MergePageSnapshot:
+    """One final raster + OCR result cached on disk for ``--ocr --pdf-merge``."""
+
+    png_path: Path
+    size_px: tuple[int, int]
+    boxes: list[TextBox]
+
+
+def _run_ocr_merge(
+    input_path: Path,
+    input_root: Path,
+    output_dir: Path,
+    merged_dst: Path,
+    opts: ConvertOptions,
+    report: BatchReport,
+) -> BatchReport:
+    """Two-pass ``--ocr --pdf-merge`` flow (T-028, FR-16 / ADR-22).
+
+    Pass 1 runs decode -> EXIF -> colour -> FR-15 scan -> flatten -> FR-14
+    DPI resample per page (``_iter_prepared_pages``), runs OCR once on that
+    final raster, and caches a lossless PNG snapshot plus its ``TextBox``
+    list in a ``TemporaryDirectory`` (cleaned up on exit).  Decode/OCR
+    failures discard the file's partial snapshots and become ``failed``
+    records without aborting the batch (FR-08).
+
+    Pass 2 re-opens the snapshots one at a time in filename order into
+    :func:`merge_pdf`, then appends each page's invisible text layer with
+    ``page_index`` -- no second OCR inference and at most one page image
+    resident in memory (NFR-02).  Merge/text-layer failures are fatal
+    (deliverable not landed, ARCHITECTURE section 6).
+    """
+    dpi = float(opts.dpi) if opts.dpi is not None else 72.0
+    engine = get_ocr_engine(opts.ocr_lang, opts.ocr_model_dir)
+    with tempfile.TemporaryDirectory(prefix="imgconv_ocr_merge_") as tmp_dir:
+        cache_dir = Path(tmp_dir)
+        cached_pages: list[_MergePageSnapshot] = []
+        success_indices: list[int] = []
+        for src in scan_files(input_path, opts.recursive):
+            started = time.perf_counter()
+            if src.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                report.records.append(
+                    FileRecord(
+                        src=src,
+                        dst=build_output_path(src, input_root, output_dir, "pdf"),
+                        status="skipped",
+                        reason=(
+                            f"not an image or unsupported format: "
+                            f"{src.suffix or '(no extension)'}"
+                        ),
+                    )
+                )
+                continue
+            src_dpi_default: int | None = None
+            file_pages: list[_MergePageSnapshot] = []
+            first_steps: list | None = None
+            try:
+                if opts.dpi is not None:  # ADR-18: resolve once, report fallbacks
+                    probe = decode_image(src, opts)
+                    _src_dpi, is_default = resolve_src_dpi(probe, opts.src_dpi)
+                    probe.close()
+                    if is_default:
+                        src_dpi_default = _src_dpi
+                for page, steps in _iter_prepared_pages(src, opts):
+                    boxes = engine.recognize(page)
+                    snapshot = cache_dir / f"page_{len(cached_pages) + len(file_pages):06d}.png"
+                    page.save(snapshot, format="PNG")
+                    file_pages.append(
+                        _MergePageSnapshot(
+                            png_path=snapshot,
+                            size_px=(page.width, page.height),
+                            boxes=boxes,
+                        )
+                    )
+                    if len(file_pages) == 1:
+                        first_steps = steps or None
+            except ImageConvError as exc:
+                for item in file_pages:
+                    item.png_path.unlink(missing_ok=True)
+                report.records.append(
+                    FileRecord(
+                        src=src,
+                        dst=merged_dst,
+                        status="failed",
+                        reason=str(exc),
+                        duration_ms=round((time.perf_counter() - started) * 1000),
+                        ocr_status="failed",
+                    )
+                )
+                continue
+            cached_pages.extend(file_pages)
+            success_indices.append(len(report.records))
+            ocr_chars = sum(len(box.text) for item in file_pages for box in item.boxes)
+            report.records.append(
+                FileRecord(
+                    src=src,
+                    dst=merged_dst,
+                    status="success",
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                    steps=first_steps,
+                    src_dpi_default=src_dpi_default,
+                    ocr_status="applied" if ocr_chars else "ocr-empty",
+                    ocr_chars=ocr_chars,
+                )
+            )
+        if not cached_pages:
+            return report
+
+        def snapshot_pages():
+            for item in cached_pages:
+                with Image.open(item.png_path) as snap:
+                    snap.load()
+                    rgb = snap.convert("RGB")
+                yield rgb
+
+        merge_pdf(snapshot_pages(), merged_dst, dpi=dpi)
+        for page_index, item in enumerate(cached_pages):
+            width_px, height_px = item.size_px
+            page_size_pt = (width_px * 72.0 / dpi, height_px * 72.0 / dpi)
+            add_invisible_text_layer(
+                merged_dst, page_size_pt, item.boxes, item.size_px, page_index=page_index
+            )
+        report.pdf_merge = (merged_dst, len(cached_pages))
+        merged_size = merged_dst.stat().st_size
+        for record_index in success_indices:
+            report.records[record_index].out_size = merged_size
+        return report
+
+
 def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions) -> BatchReport:
     """Batch-convert every eligible file below *input_path* (ARCHITECTURE section 3).
 
@@ -341,7 +485,8 @@ def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions
     documents, pages in filename order (ADR-17).  ``pdf_merge`` with any
     other target format raises ``ParamError`` (the CLI rejects it as a
     usage error, exit 2, before dispatching; the core guard covers direct
-    callers).
+    callers).  ``opts.ocr`` with any non-PDF target likewise raises
+    ``ParamError`` (T-028 core guard; the CLI exits 2 before dispatch).
     """
     input_path = Path(input_path)
     if not input_path.exists():
@@ -349,6 +494,8 @@ def run_batch(input_path: Path, output_dir: Path, fmt: str, opts: ConvertOptions
     target = normalize_format(fmt)  # canonical name, for content comparison only
     if opts.pdf_merge and target != "PDF":
         raise ParamError(input_path, "--pdf-merge requires -f pdf")
+    if opts.ocr and target != "PDF":
+        raise ParamError(input_path, "--ocr requires -f pdf")
     if opts.pdf_merge:
         return _run_merge(input_path, Path(output_dir), opts)
     input_root = input_path if input_path.is_dir() else input_path.parent
