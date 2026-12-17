@@ -20,6 +20,11 @@ and the failure details are printed.  The exit code is non-zero when any
 executed stage failed.  ``--fast`` stops after the first failing stage;
 ``--skip-build`` skips stage ④ (used by the ci.yml matrix jobs -- the
 dedicated build-smoke job runs the full script instead).
+
+T-030 (FR-18, ARCHITECTURE.md section 7 stage 5): ``--with-nuitka`` appends
+an optional stage ⑤ (``python build_notika.py --clean --smoke`` -- Nuitka
+standalone onedir build + Python-free clean-directory smoke).  The default
+four-stage behaviour, timing and :data:`COMMANDS` stay unchanged.
 """
 
 from __future__ import annotations
@@ -35,7 +40,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["COMMANDS", "BUILD_SMOKE_TITLE", "StageResult", "main"]
+__all__ = [
+    "BUILD_SMOKE_TITLE",
+    "COMMANDS",
+    "NUITKA_COMMAND",
+    "NUITKA_SMOKE_TITLE",
+    "StageResult",
+    "main",
+    "run_build_smoke",
+    "run_nuitka_smoke",
+]
 
 REPO_ROOT = Path(__file__).resolve().parent
 
@@ -58,6 +72,10 @@ BUILD_COMMAND: list[str] = [sys.executable, "-m", "build", "--wheel"]
 #: 阶段④汇总表标题:它是多步脚本(build → 临时 venv 安装 → imgconv --version),
 #: 不是单条命令,因此独立于 :data:`COMMANDS`。
 BUILD_SMOKE_TITLE = "④ build 冒烟(python -m build --wheel + 临时 venv 安装 + imgconv --version)"
+
+#: 阶段⑤(T-030, 可选 ``--with-nuitka``): Nuitka onedir 构建 + 无 Python 干净目录冒烟。
+NUITKA_COMMAND: list[str] = [sys.executable, "build_notika.py", "--clean", "--smoke"]
+NUITKA_SMOKE_TITLE = "⑤ nuitka 冒烟(build_notika.py --clean --smoke)"
 
 
 @dataclass
@@ -144,6 +162,11 @@ def run_build_smoke() -> tuple[bool, str]:
     return True, "\n".join(pieces)
 
 
+def run_nuitka_smoke() -> tuple[bool, str]:
+    """Stage ⑤ (T-030, FR-18): run ``build_notika.py --clean --smoke``."""
+    return run_command(NUITKA_COMMAND)
+
+
 def _print_report(results: list[StageResult]) -> None:
     """Print the ✅/❌ summary table followed by failure details."""
     line = "=" * 72
@@ -176,9 +199,16 @@ def main(argv: list[str] | None = None) -> int:
         prog="ci_local",
         description="ImageConv 本地一键 CI 门禁(四阶段,与 .github/workflows/ci.yml 同源,ADR-07)",
     )
-    parser.add_argument("--fast", action="store_true", help="首个失败阶段后立即停止,后续阶段不再执行")
+    parser.add_argument(
+        "--fast", action="store_true", help="首个失败阶段后立即停止,后续阶段不再执行"
+    )
     parser.add_argument(
         "--skip-build", action="store_true", help="跳过阶段④ build 冒烟(ci.yml 矩阵 job 使用)"
+    )
+    parser.add_argument(
+        "--with-nuitka",
+        action="store_true",
+        help="追加阶段⑤ Nuitka onedir 构建与无 Python 干净目录冒烟(默认不启用)",
     )
     args = parser.parse_args(argv)
 
@@ -187,6 +217,8 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if not args.skip_build:
         stages.append((BUILD_SMOKE_TITLE, run_build_smoke))
+    if args.with_nuitka:
+        stages.append((NUITKA_SMOKE_TITLE, run_nuitka_smoke))
 
     results: list[StageResult] = []
     any_failed = False
