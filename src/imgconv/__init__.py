@@ -1,4 +1,4 @@
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # FR-17 / ADR-23 (T-029): single verbatim copyright notice (full-width
 # parentheses in the Chinese part, ASCII ", " after it, trailing period).

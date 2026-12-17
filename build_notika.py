@@ -291,7 +291,12 @@ def find_local_model_dir(explicit: Path | None = None) -> Path | None:
         candidates.append(Path(env_dir))
     candidates.append(REPO_ROOT / "build" / "ocr_models" / "ch")
     candidates.append(REPO_ROOT / "build" / "ocr_models" / "en")
-    candidates.append(_default_ocr_cache_dir() / "ch")
+    cache_root = _default_ocr_cache_dir()
+    # resolve_ocr_model_dir() 按缓存根/<model_id>/ 落盘(ADR-21)
+    candidates.append(cache_root / "ppocrv4_mobile_ch")
+    candidates.append(cache_root / "ppocrv4_mobile_en")
+    candidates.append(cache_root / "ch")
+    candidates.append(cache_root / "en")
     for candidate in candidates:
         if candidate.is_dir() and all(
             (candidate / name).is_file() and (candidate / name).stat().st_size > 0
@@ -423,7 +428,11 @@ def run_smoke(app_dir: Path, model_dir: Path | None = None) -> None:
         plain_png = io_dir / "sample.png"
         Image.new("RGB", (48, 32), (30, 120, 200)).save(plain_png)
         jpg = _run_exe(exe, ["-i", str(plain_png), "-o", str(out_dir), "-f", "jpg"], env, work)
-        if jpg.returncode != 0 or not (out_dir / "sample.jpg").is_file():
+        if (
+            jpg.returncode != 0
+            or not (out_dir / "sample.jpg").is_file()
+            or COPYRIGHT_NOTICE not in jpg.stderr
+        ):
             raise BuildError(
                 f"冒烟 PNG→JPG 失败(exit={jpg.returncode}):\n{jpg.stdout}\n{jpg.stderr}"
             )
@@ -449,7 +458,11 @@ def run_smoke(app_dir: Path, model_dir: Path | None = None) -> None:
             work,
         )
         pdf_path = ocr_out / "doc.pdf"
-        if pdf.returncode != 0 or not pdf_path.is_file():
+        if (
+            pdf.returncode != 0
+            or not pdf_path.is_file()
+            or COPYRIGHT_NOTICE not in pdf.stderr
+        ):
             raise BuildError(
                 f"冒烟 --ocr PDF 失败(exit={pdf.returncode}):\n{pdf.stdout}\n{pdf.stderr}"
             )

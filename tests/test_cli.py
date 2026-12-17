@@ -352,6 +352,21 @@ def test_reconfigure_stdio_tolerates_broken_streams(monkeypatch):
     _reconfigure_stdio()  # must not raise
 
 
+def test_help_documents_every_parser_action_from_single_source(capsys):
+    # T-031 / AC-07: introspect the live parser so a newly added option
+    # cannot silently skip --help documentation (including -h/--help and
+    # the -r/--recursive/--no-recursive group).
+    parser = cli_main.build_parser()
+    main(["--help"])
+    out = capsys.readouterr().out
+    for action in parser._actions:
+        assert action.help, action.option_strings
+        for token in action.option_strings:
+            assert token in out, f"missing {token} in --help"
+    assert parser.epilog == imgconv.COPYRIGHT_NOTICE
+    assert out.rstrip("\n").endswith(imgconv.COPYRIGHT_NOTICE)
+
+
 def test_help_documents_m6_ocr_parameters_and_constraints(capsys):
     # T-028 / FR-16 (ARCHITECTURE v1.10 section 6): --ocr requires -f pdf
     # (else exit 2); --ocr-lang is restricted to ch/en; without --ocr the

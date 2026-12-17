@@ -293,6 +293,108 @@ def test_run_smoke_requires_local_models(tmp_path, monkeypatch):
         build_notika.run_smoke(app)
 
 
+def test_run_smoke_requires_copyright_notice_on_convert_stderr(tmp_path, monkeypatch):
+    exe_name = "imgconv.exe" if sys.platform == "win32" else "imgconv"
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / exe_name).write_bytes(b"MZ")
+    models = _make_model_dir(tmp_path / "models")
+
+    def make_exe(omit_jpg: bool, omit_pdf: bool):
+        def fake_run_exe(exe, args, env, cwd):
+            if args == ["--version"]:
+                return _ok(stdout=f"1.3.0\n{COPYRIGHT_NOTICE}\n")
+            if args == ["--help"]:
+                return _ok(stdout=f"usage: imgconv [--ocr]\n{COPYRIGHT_NOTICE}\n")
+            out = Path(args[args.index("-o") + 1])
+            if "-f" in args and args[args.index("-f") + 1] == "jpg":
+                (out / "sample.jpg").parent.mkdir(parents=True, exist_ok=True)
+                (out / "sample.jpg").write_bytes(b"\xff\xd8\xff")
+                stderr = "" if omit_jpg else f"{COPYRIGHT_NOTICE}\n"
+                return _ok(stdout="已转换", stderr=stderr)
+            (out / "doc.pdf").parent.mkdir(parents=True, exist_ok=True)
+            (out / "doc.pdf").write_bytes(b"%PDF-1.4\nBT 3 Tr ET\n%%EOF")
+            stderr = "" if omit_pdf else f"{COPYRIGHT_NOTICE}\n"
+            return _ok(stdout="已转换", stderr=stderr)
+
+        return fake_run_exe
+
+    monkeypatch.setattr(build_notika, "_run_exe", make_exe(omit_jpg=True, omit_pdf=False))
+    with pytest.raises(build_notika.BuildError, match="PNG→JPG 失败"):
+        build_notika.run_smoke(app, models)
+    monkeypatch.setattr(build_notika, "_run_exe", make_exe(omit_jpg=False, omit_pdf=True))
+    with pytest.raises(build_notika.BuildError, match="--ocr PDF 失败"):
+        build_notika.run_smoke(app, models)
+
+
+def test_find_local_model_dir_checks_cache_model_id_layout(tmp_path, monkeypatch):
+    monkeypatch.delenv("IMGCONV_OCR_MODEL_DIR", raising=False)
+    monkeypatch.setattr(build_notika, "REPO_ROOT", tmp_path / "repo")
+    cache_root = tmp_path / "cache"
+    monkeypatch.setattr(build_notika, "_default_ocr_cache_dir", lambda: cache_root)
+    assert build_notika.find_local_model_dir() is None
+
+    cached = _make_model_dir(cache_root / "ppocrv4_mobile_ch")
+    assert build_notika.find_local_model_dir() == cached.resolve()
+
+    # Explicit directory wins over the cache lookup.
+    explicit = _make_model_dir(tmp_path / "explicit")
+    assert build_notika.find_local_model_dir(explicit) == explicit.resolve()
+
+
+# --- release.yml contract (T-031, FR-18 / AC-33 / AC-34) ----------------------
+
+
+def _workflow_text() -> str:
+    return (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+
+def _job_block(text: str, job: str) -> str:
+    marker = f"\n  {job}:\n"
+    start = text.index(marker)
+    rest = text[start + 1 :]
+    match = re.search(r"\n  [a-z][a-z0-9_-]*:\n", rest)
+    return rest if match is None else rest[: match.start() + 1]
+
+
+def test_release_workflow_builds_nuitka_onedir_matrix():
+    block = _job_block(_workflow_text(), "nuitka")
+    assert "runs-on: ${{ matrix.os }}" in block
+    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in block
+    assert 'python-version: "3.11"' in block
+    assert "libcairo2-dev" in block and "pkg-config" in block
+    assert 'pip install -e ".[dev]"' in block
+    assert "actions/cache@v4" in block
+    assert "_REGISTRY" in block and "sha256" in block
+    assert "default_ocr_cache_dir" in block
+    assert "ocr-models-ppocrv4-mobile-${{ runner.os }}-${{ steps.ocr-key.outputs.digest }}" in block
+    assert "python build_notika.py --clean --smoke --model-dir" in block
+    assert "find_embedded_models" in block
+    assert "imgconv-${version}-${os}-${arch}" in block
+    assert "shutil.make_archive" in block
+    assert "dist/imgconv-*.zip" in block
+    assert "if-no-files-found: error" in block
+
+
+def test_release_workflow_publishes_wheel_sdist_and_onedir_once():
+    text = _workflow_text()
+    release_block = _job_block(text, "release")
+    nuitka_block = _job_block(text, "nuitka")
+    publish_block = _job_block(text, "publish")
+    assert "python ci_local.py" in release_block
+    assert "python -m build" in release_block
+    assert "name: python-dist" in release_block
+    assert "dist/*.whl" in release_block and "dist/*.tar.gz" in release_block
+    assert "gh release create" not in release_block and "gh release create" not in nuitka_block
+    assert "needs: [release, nuitka]" in publish_block
+    assert "actions/download-artifact@v4" in publish_block
+    assert "merge-multiple: true" in publish_block
+    assert publish_block.count("gh release create") == 1
+    for glob in ("dist/*.whl", "dist/*.tar.gz", "dist/imgconv-*.zip"):
+        assert glob in publish_block
+    assert text.count("gh release create") == 1
+
+
 def test_clean_runtime_env_strips_python_and_venv(monkeypatch):
     monkeypatch.setenv("PYTHONPATH", "D:/repo/src")
     monkeypatch.setenv("PYTHONHOME", "C:/python")
@@ -316,17 +418,17 @@ def test_run_smoke_happy_path_and_failure_detection(tmp_path, monkeypatch):
     def fake_run_exe(exe, args, env, cwd):
         calls.append(args)
         if args == ["--version"]:
-            return _ok(stdout=f"1.2.0\n{COPYRIGHT_NOTICE}\n")
+            return _ok(stdout=f"1.3.0\n{COPYRIGHT_NOTICE}\n")
         if args == ["--help"]:
             return _ok(stdout=f"usage: imgconv [--ocr]\n{COPYRIGHT_NOTICE}\n")
         out = Path(args[args.index("-o") + 1])
         if "-f" in args and args[args.index("-f") + 1] == "jpg":
             (out / "sample.jpg").parent.mkdir(parents=True, exist_ok=True)
             (out / "sample.jpg").write_bytes(b"\xff\xd8\xff")
-            return _ok(stdout="已转换")
+            return _ok(stdout="已转换", stderr=f"{COPYRIGHT_NOTICE}\n")
         (out / "doc.pdf").parent.mkdir(parents=True, exist_ok=True)
         (out / "doc.pdf").write_bytes(b"%PDF-1.4\nBT 3 Tr ET\n%%EOF")
-        return _ok(stdout="已转换")
+        return _ok(stdout="已转换", stderr=f"{COPYRIGHT_NOTICE}\n")
 
     monkeypatch.setattr(build_notika, "_run_exe", fake_run_exe)
     build_notika.run_smoke(app, models)
@@ -335,7 +437,7 @@ def test_run_smoke_happy_path_and_failure_detection(tmp_path, monkeypatch):
 
     # --version missing copyright notice -> smoke fails
     def bad_version_exe(exe, args, env, cwd):
-        return _ok(stdout="1.2.0\n") if args == ["--version"] else _ok()
+        return _ok(stdout="1.3.0\n") if args == ["--version"] else _ok()
 
     monkeypatch.setattr(build_notika, "_run_exe", bad_version_exe)
     with pytest.raises(build_notika.BuildError, match="--version 失败"):
