@@ -1,0 +1,360 @@
+"""T-030 tests: build_notika.py contract (FR-18, AC-33/34, ADR-24).
+
+Real Nuitka compilation and clean-directory smoke run only via
+``ci_local.py --with-nuitka`` (or ``python build_notika.py --smoke``); the
+default pytest suite uses mocks/temp dirs so the 9-matrix CI never compiles.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from imgconv import COPYRIGHT_NOTICE
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import build_notika  # noqa: E402
+
+
+def _ok(stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+
+
+def _make_model_dir(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for name in build_notika.REQUIRED_MODEL_FILES:
+        (root / name).write_bytes(b"model-bytes")
+    return root
+
+
+# --- CLI argument parsing & pyproject dev dependency --------------------------
+
+
+def test_cli_defaults_and_overrides(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika, "check_nuitka", lambda: None)
+    monkeypatch.setattr(build_notika, "detect_c_compiler", lambda: "msvc")
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        (tmp_path / "out" / "main.dist").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "out" / "main.dist" / "imgconv.exe").write_bytes(b"MZ")
+        return _ok()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert build_notika.main(["--output-dir", str(tmp_path / "out"), "--jobs", "3"]) == 0
+    assert (tmp_path / "out" / "imgconv" / "imgconv.exe").is_file()
+    cmd = captured["cmd"]
+    assert cmd[:3] == [sys.executable, "-m", "nuitka"]
+    assert "--standalone" in cmd and "--onefile" not in cmd
+    assert "--jobs=3" in cmd
+    assert captured["kwargs"]["env"]["PYTHONPATH"].split(";")[0].endswith("src")
+
+    args = build_notika.build_parser().parse_args([])
+    assert args.output_dir == build_notika.REPO_ROOT / "dist"
+    assert not args.clean and not args.smoke and args.jobs is None
+
+
+def test_pyproject_declares_nuitka_only_in_dev():
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    project_block = text.split("[project.optional-dependencies]", 1)[0]
+    dev_block = text.split("[project.optional-dependencies]", 1)[1]
+    assert '"nuitka>=2.6,<3.0"' in dev_block
+    for banned in ("paddlepaddle", "paddleocr"):
+        assert banned not in project_block.lower() and banned not in dev_block.lower()
+    assert re.search(r'^\s*"nuitka', dev_block, re.MULTILINE)
+
+
+# --- preflight checks ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_version", [(3, 9, 9), (3, 13, 0), (4, 0, 0)])
+def test_preflight_rejects_unsupported_python(bad_version, capsys, monkeypatch):
+    monkeypatch.setattr(build_notika, "check_nuitka", lambda: pytest.fail("nuitka checked"))
+    monkeypatch.setattr(build_notika.sys, "version_info", bad_version)
+    assert build_notika.main([]) != 0
+    err = capsys.readouterr().err
+    assert ">=3.10,<3.13" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("good_version", [(3, 10, 0), (3, 11, 18), (3, 12, 5)])
+def test_preflight_accepts_python_310_to_312(good_version):
+    build_notika.check_python_version(good_version)
+
+
+def test_preflight_missing_nuitka_gives_install_hint(capsys, monkeypatch):
+    monkeypatch.setattr(build_notika, "detect_c_compiler", lambda: pytest.fail("compiler checked"))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess([], 1, "", "No module named nuitka"),
+    )
+    assert build_notika.main([]) != 0
+    err = capsys.readouterr().err
+    assert 'pip install -e ".[dev]"' in err and "Traceback" not in err
+
+
+def test_preflight_windows_msvc_via_vswhere(monkeypatch):
+    monkeypatch.setattr(build_notika.shutil, "which", lambda name: None)
+    monkeypatch.delenv("VCToolsInstallDir", raising=False)
+    monkeypatch.setattr(build_notika, "_find_msvc_via_vswhere", lambda: True)
+    assert build_notika.detect_c_compiler("win32") == "msvc"
+    monkeypatch.setattr(build_notika, "_find_msvc_via_vswhere", lambda: False)
+    with pytest.raises(build_notika.BuildError, match="Visual Studio 2022 Build Tools"):
+        build_notika.detect_c_compiler("win32")
+
+
+def test_preflight_linux_and_macos_compilers(monkeypatch, capsys):
+    monkeypatch.setattr(build_notika.shutil, "which", lambda name: None)
+    with pytest.raises(build_notika.BuildError, match="build-essential"):
+        build_notika.detect_c_compiler("linux")
+    with pytest.raises(build_notika.BuildError, match="xcode-select --install"):
+        build_notika.detect_c_compiler("darwin")
+
+    monkeypatch.setattr(
+        build_notika.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "clang" else None
+    )
+    assert build_notika.detect_c_compiler("darwin") == "clang"
+    assert build_notika.detect_c_compiler("linux") == "clang"
+    monkeypatch.setattr(
+        build_notika.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "gcc" else None
+    )
+    assert build_notika.detect_c_compiler("linux") == "gcc"
+
+
+def test_preflight_main_catches_missing_compiler(capsys, monkeypatch):
+    monkeypatch.setattr(build_notika, "check_nuitka", lambda: None)
+    monkeypatch.setattr(
+        build_notika,
+        "detect_c_compiler",
+        lambda: (_ for _ in ()).throw(build_notika.BuildError("未检测到可用的 C 编译器")),
+    )
+    assert build_notika.main([]) != 0
+    assert "未检测到可用的 C 编译器" in capsys.readouterr().err
+
+
+# --- Nuitka command assembly & clean safety -----------------------------------
+
+
+def test_nuitka_command_includes_lazy_packages_and_excludes_paddle(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika, "detect_msvc_version", lambda: None)
+    cmd = build_notika.build_nuitka_command(tmp_path, 8, "msvc", Path("entry.py"))
+    for flag in (
+        "--standalone",
+        "--include-package=imgconv",
+        "--include-package=onnxruntime",
+        "--include-package-data=onnxruntime",
+        "--include-package=cv2",
+        "--nofollow-import-to=paddle",
+        "--nofollow-import-to=paddleocr",
+        "--noinclude-data-files=*.onnx",
+        "--assume-yes-for-downloads",
+        "--output-filename=imgconv",
+        "--jobs=8",
+    ):
+        assert flag in cmd, flag
+    assert "--onefile" not in cmd
+    assert "--mingw64" not in cmd
+    assert "--msvc=" not in " ".join(cmd)
+    if sys.platform == "win32":
+        assert "--force-dll-dependency-cache-update" in cmd
+    else:
+        assert "--force-dll-dependency-cache-update" not in cmd
+
+
+def test_nuitka_env_injects_src_and_windows_dll_dirs(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika.sys, "platform", "linux")
+    monkeypatch.setenv("PYTHONPATH", "existing")
+    monkeypatch.delenv("PATH", raising=False)
+    env = build_notika._nuitka_env()
+    assert env["PYTHONPATH"].startswith(str(build_notika.SRC_DIR) + build_notika.os.pathsep)
+    assert "PATH" not in env
+
+    (tmp_path / "Library" / "bin").mkdir(parents=True)
+    (tmp_path / "DLLs").mkdir()
+    monkeypatch.setattr(build_notika.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(build_notika.sys, "platform", "win32")
+    monkeypatch.setenv("PATH", r"C:\Windows\System32")
+    env = build_notika._nuitka_env()
+    assert str(tmp_path / "Library" / "bin") in env["PATH"]
+    assert env["PATH"].endswith(build_notika.os.pathsep + r"C:\Windows\System32")
+
+
+def test_nuitka_command_prefers_msvc_143_on_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika.sys, "platform", "win32")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            [], 0, "", "FATAL: Installed MSVC versions are '14.5','14.3'.\n"
+        ),
+    )
+    assert build_notika.detect_msvc_version() == "14.3"
+    cmd = build_notika.build_nuitka_command(tmp_path, 4, "msvc")
+    assert "--msvc=14.3" in cmd
+
+    # Explicit override wins over auto-detection
+    assert "--msvc=14.5" in build_notika.build_nuitka_command(
+        tmp_path, 4, "msvc", msvc_version="14.5"
+    )
+
+
+def test_detect_msvc_version_fallbacks(monkeypatch):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            [], 0, "", "Installed MSVC versions are '14.5'."
+        ),
+    )
+    assert build_notika.detect_msvc_version() == "14.5"
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, "", "No MSVC")
+    )
+    assert build_notika.detect_msvc_version() is None
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("nuitka missing"))
+    )
+    assert build_notika.detect_msvc_version() is None
+
+
+def test_nuitka_command_mingw_flag_only_for_windows_gcc(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika.sys, "platform", "win32")
+    assert "--mingw64" in build_notika.build_nuitka_command(tmp_path, 4, "gcc")
+    monkeypatch.setattr(build_notika.sys, "platform", "linux")
+    assert "--mingw64" not in build_notika.build_nuitka_command(tmp_path, 4, "gcc")
+
+
+def test_clean_artifacts_only_removes_product_dirs(tmp_path):
+    out = tmp_path / "out"
+    for name in ("imgconv", "main.dist"):
+        (out / name).mkdir(parents=True)
+        (out / name / "old.bin").write_bytes(b"old")
+    (out / "keep.txt").write_text("keep me", encoding="utf-8")
+    build_notika.clean_artifacts(out)
+    assert not (out / "imgconv").exists() and not (out / "main.dist").exists()
+    assert (out / "keep.txt").read_text(encoding="utf-8") == "keep me"
+    with pytest.raises(build_notika.BuildError, match="根目录"):
+        build_notika.clean_artifacts(Path(Path.cwd().anchor))
+
+
+def test_retry_os_retries_transient_permission_error(monkeypatch):
+    monkeypatch.setattr(build_notika.time, "sleep", lambda _s: None)
+    calls: list[str] = []
+
+    def flaky(_src, _dst):
+        calls.append("try")
+        if len(calls) < 3:
+            raise PermissionError(32, "file in use")
+        return "moved"
+
+    assert build_notika._retry_os(flaky, "a", "b") == "moved"
+    assert len(calls) == 3
+
+    def always_fails(*_args):
+        raise OSError(32, "still locked")
+
+    with pytest.raises(OSError, match="still locked"):
+        build_notika._retry_os(always_fails, "a", "b", attempts=2, delay=0)
+
+
+# --- model leak detection & smoke flow ----------------------------------------
+
+
+def test_embedded_model_fails_build(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(build_notika, "check_nuitka", lambda: None)
+    monkeypatch.setattr(build_notika, "detect_c_compiler", lambda: "msvc")
+
+    def fake_run(cmd, **kwargs):
+        dist = tmp_path / "main.dist"
+        (dist / "onnxruntime" / "models").mkdir(parents=True, exist_ok=True)
+        (dist / "onnxruntime" / "models" / "det.onnx").write_bytes(b"weights")
+        return _ok()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert build_notika.main(["--output-dir", str(tmp_path)]) != 0
+    err = capsys.readouterr().err
+    assert "禁止内嵌" in err and "det.onnx" in err
+
+
+def test_run_smoke_requires_local_models(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.setattr(build_notika, "find_local_model_dir", lambda explicit=None: None)
+    with pytest.raises(build_notika.BuildError, match="未找到本地 OCR 模型目录"):
+        build_notika.run_smoke(app)
+
+
+def test_clean_runtime_env_strips_python_and_venv(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "D:/repo/src")
+    monkeypatch.setenv("PYTHONHOME", "C:/python")
+    monkeypatch.setenv("VIRTUAL_ENV", "C:/venv")
+    monkeypatch.setenv("CONDA_PREFIX", "C:/conda")
+    monkeypatch.setenv("IMGCONV_OCR_MODEL_DIR", "D:/models")
+    env = build_notika._clean_runtime_env()
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "IMGCONV_OCR_MODEL_DIR"):
+        assert key not in env
+    assert "python" not in env["PATH"].lower() and "conda" not in env["PATH"].lower()
+
+
+def test_run_smoke_happy_path_and_failure_detection(tmp_path, monkeypatch):
+    exe_name = "imgconv.exe" if sys.platform == "win32" else "imgconv"
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / exe_name).write_bytes(b"MZ")
+    models = _make_model_dir(tmp_path / "models")
+    calls: list[list[str]] = []
+
+    def fake_run_exe(exe, args, env, cwd):
+        calls.append(args)
+        if args == ["--version"]:
+            return _ok(stdout=f"1.2.0\n{COPYRIGHT_NOTICE}\n")
+        if args == ["--help"]:
+            return _ok(stdout=f"usage: imgconv [--ocr]\n{COPYRIGHT_NOTICE}\n")
+        out = Path(args[args.index("-o") + 1])
+        if "-f" in args and args[args.index("-f") + 1] == "jpg":
+            (out / "sample.jpg").parent.mkdir(parents=True, exist_ok=True)
+            (out / "sample.jpg").write_bytes(b"\xff\xd8\xff")
+            return _ok(stdout="已转换")
+        (out / "doc.pdf").parent.mkdir(parents=True, exist_ok=True)
+        (out / "doc.pdf").write_bytes(b"%PDF-1.4\nBT 3 Tr ET\n%%EOF")
+        return _ok(stdout="已转换")
+
+    monkeypatch.setattr(build_notika, "_run_exe", fake_run_exe)
+    build_notika.run_smoke(app, models)
+    assert len(calls) == 4
+    assert "--ocr" in calls[-1] and str(models) in calls[-1]
+
+    # --version missing copyright notice -> smoke fails
+    def bad_version_exe(exe, args, env, cwd):
+        return _ok(stdout="1.2.0\n") if args == ["--version"] else _ok()
+
+    monkeypatch.setattr(build_notika, "_run_exe", bad_version_exe)
+    with pytest.raises(build_notika.BuildError, match="--version 失败"):
+        build_notika.run_smoke(app, models)
+
+
+def test_main_with_smoke_runs_build_then_smoke(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika, "check_nuitka", lambda: None)
+    monkeypatch.setattr(build_notika, "detect_c_compiler", lambda: "msvc")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: (
+            (tmp_path / "main.dist").mkdir(parents=True, exist_ok=True),
+            (tmp_path / "main.dist" / "imgconv.exe").write_bytes(b"MZ"),
+            _ok(),
+        )[-1],
+    )
+    smoked: list[Path] = []
+    monkeypatch.setattr(build_notika, "run_smoke", lambda app, model_dir=None: smoked.append(app))
+    assert build_notika.main(["--output-dir", str(tmp_path), "--clean", "--smoke"]) == 0
+    assert smoked == [tmp_path / "imgconv"]
