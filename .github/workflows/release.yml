@@ -1,10 +1,16 @@
-# ImageConv Release (T-017).
+# ImageConv Release (T-017; T-031 adds the 3-platform Nuitka onedir matrix).
 #
 # ADR-07: 门禁命令的唯一来源是仓库根目录的 ci_local.py(COMMANDS 常量)。
-# 本工作流在发布前运行完整四阶段门禁(默认模式,禁止 --skip-build),
-# 全绿后才构建分发物并创建 GitHub Release。python -m build 与 gh release
-# create 是发布编排步骤(TASKS.md T-017 指派),不是门禁命令,不属于 COMMANDS 表。
-# 仅将 wheel 与 sdist 挂为 Release 附件,不发布 PyPI。
+# release job 在发布前运行完整四阶段门禁(默认模式,禁止 --skip-build),
+# 并构建 wheel + sdist; nuitka job 在 ubuntu/windows/macos 三平台(Python
+# 3.11)执行 ``python build_notika.py --clean --smoke``(FR-18/AC-33/AC-34):
+#   - onedir 默认内置 OCR 推理库,但绝不内嵌模型文件(AC-34);
+#   - 冒烟用 OCR 模型由 actions/cache 提供(缓存 key 为锁定模型清单的
+#     SHA-256,缓存未命中时由源码版 resolve_ocr_model_dir 下载并按锁定
+#     SHA-256 校验),再经 ``--ocr-model-dir`` 传给干净目录冒烟;
+#   - 冒烟通过后打包为 ``imgconv-<version>-<os>-<arch>.zip``。
+# publish job 汇总两路 artifact 后一次性创建 GitHub Release(避免 release
+# 与三平台 matrix 并发写同一 Release 的竞争);仅挂附件,不发布 PyPI。
 #
 # T-020 后补:svglib 的传递依赖 pycairo 在 Linux 无预编译轮子,需要
 # pkg-config + libcairo2-dev 才能从 sdist 编译。ci.yml 在 T-020 已补同
@@ -39,14 +45,100 @@ jobs:
         run: python ci_local.py
       - name: Build wheel and sdist
         run: python -m build
-      - name: Create GitHub Release with wheel and sdist assets
+      - name: Upload wheel and sdist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  nuitka:
+    name: nuitka onedir (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Linux system deps (cairo headers for pycairo sdist)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+      - name: Install package with dev dependencies
+        run: pip install -e ".[dev]"
+      - name: Compute locked OCR model cache key (SHA-256 of locked model specs)
+        id: ocr-key
+        shell: bash
+        run: |
+          digest=$(python -c "import hashlib; from imgconv.core.ocrops import _REGISTRY as R; print(hashlib.sha256('|'.join(f'{l}/{n}:{s.size}:{s.sha256}' for l,g in sorted(R.items()) for n,s in sorted(g.files.items())).encode()).hexdigest(), end='')")
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+      - name: Resolve OCR model cache directory
+        id: ocr-dir
+        shell: bash
+        run: |
+          cache_dir=$(python -c "from imgconv.core.ocrops import default_ocr_cache_dir; print(default_ocr_cache_dir().as_posix(), end='')")
+          echo "path=${cache_dir}" >> "$GITHUB_OUTPUT"
+      - name: Restore OCR model cache (models are never embedded in the onedir)
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.ocr-dir.outputs.path }}
+          key: ocr-models-ppocrv4-mobile-${{ runner.os }}-${{ steps.ocr-key.outputs.digest }}
+      - name: Ensure locked OCR models in cache (SHA-256 verified download on miss)
+        run: python -c "from imgconv.core.ocrops import resolve_ocr_model_dir; resolve_ocr_model_dir('ch', None)"
+      - name: Build Nuitka onedir and run clean-directory smoke (AC-33/34)
+        shell: bash
+        run: |
+          model_dir=$(python -c "from imgconv.core.ocrops import resolve_ocr_model_dir; print(resolve_ocr_model_dir('ch', None).det.parent.as_posix(), end='')")
+          python build_notika.py --clean --smoke --model-dir "${model_dir}"
+      - name: Assert dist contains no embedded OCR model files (AC-34)
+        shell: bash
+        run: |
+          python -c "import sys; import build_notika as b; leaked = b.find_embedded_models(b.REPO_ROOT / 'dist' / 'imgconv'); print('embedded models:', leaked); sys.exit(1 if leaked else 0)"
+      - name: Package onedir as imgconv-<version>-<os>-<arch>.zip
+        id: package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          os=$(echo "${RUNNER_OS}" | tr '[:upper:]' '[:lower:]')
+          arch=$(echo "${RUNNER_ARCH}" | tr '[:upper:]' '[:lower:]')
+          asset="imgconv-${version}-${os}-${arch}"
+          python -c "import shutil; shutil.make_archive('dist/${asset}', 'zip', root_dir='dist', base_dir='imgconv')"
+          echo "asset=${asset}.zip" >> "$GITHUB_OUTPUT"
+      - name: Upload onedir zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: onedir-${{ matrix.os }}
+          path: dist/imgconv-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: [release, nuitka]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "*"
+          merge-multiple: true
+      - name: Create GitHub Release with wheel, sdist and onedir zips
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ls -lh dist
           tag="${GITHUB_REF_NAME}"
           flags=""
           case "$tag" in
             *-rc*|*-alpha*|*-beta*) flags="--prerelease" ;;
           esac
           gh release create "$tag" --title "$tag" --generate-notes $flags \
-            dist/*.whl dist/*.tar.gz
+            dist/*.whl dist/*.tar.gz dist/imgconv-*.zip

@@ -1,10 +1,10 @@
 # ImageConv
 
-基于 Python Pillow 的命令行图片格式转换工具:BMP / PNG / JPG / WEBP / TIFF / GIF 六种位图格式互相转换,并支持 HEIC / SVG 输入(解码 / 栅格化)与 SVG / PDF 输出(位图嵌入容器 / 单页文档);支持单文件与批量目录处理、质量参数可配置、多图合并 PDF、DPI 输出控制与扫描图片预处理(透视 / 方向 / 纠偏 / 裁边 / 色调 / 灰度黑白),全流程由 GitHub Actions 质量门禁 + 本地对等流水线保障。
+基于 Python Pillow 的命令行图片格式转换工具:BMP / PNG / JPG / WEBP / TIFF / GIF 六种位图格式互相转换,并支持 HEIC / SVG 输入(解码 / 栅格化)与 SVG / PDF 输出(位图嵌入容器 / 单页文档);支持单文件与批量目录处理、质量参数可配置、多图合并 PDF、DPI 输出控制、扫描图片预处理(透视 / 方向 / 纠偏 / 裁边 / 色调 / 灰度黑白)与 OCR 双层可搜索 PDF;提供统一版权声明与 Nuitka onedir 免 Python 分发,全流程由 GitHub Actions 质量门禁 + 本地对等流水线保障。
 
 - 目标用户:需要批量处理图片的开发者、设计师、内容运营人员
 - 运行环境:Python >= 3.10,< 3.13(示例实测于 Python 3.11;Pillow >= 10.2, < 12.0 随安装自动带上)
-- 当前版本:1.2.0
+- 当前版本:1.3.0
 
 ## 1. 格式支持矩阵
 
@@ -39,7 +39,7 @@ HEIC 仅作输入(解码主图),PDF 仅作输出;SVG 输入(栅格化)与输出(
 | HEIC(仅输入) | 支持 | 有损(HEVC) | 仅取主图 | 多图容器取主图;`--frames` 对 HEIC 无效 |
 | SVG(输入) | 支持(渲染保留) | 矢量,栅格化成位图 | 否 | 按固有尺寸 1:1 栅格化(`--svg-scale` 缩放);无固有尺寸按宽 1024;含脚本/外部引用直接拒绝 |
 | SVG(输出) | 支持(内嵌 PNG 8-bit alpha) | 无损(内嵌 PNG,级别 6) | 否 | 合法 SVG 容器,base64 内嵌位图;`-q`/`--lossless` 无效 |
-| PDF(仅输出) | 不支持(合成背景色) | 有损(DCT/JPEG) | — | 每图一页,页面尺寸 = 图像像素(72dpi;`--dpi` 指定目标 DPI 时为 像素 ÷ DPI);`-q`/`--lossless` 无效 |
+| PDF(仅输出) | 不支持(合成背景色) | 有损(DCT/JPEG) | — | 每图一页,页面尺寸 = 图像像素(72dpi;`--dpi` 指定目标 DPI 时为 像素 ÷ DPI);`-q`/`--lossless` 无效;`--ocr` 叠加不可见可搜索文字层(v1.3.0) |
 
 ## 2. 安装
 
@@ -56,30 +56,44 @@ pip install -e ".[dev]"
 **方式二:从 GitHub Release 下载 wheel 安装**
 
 ```bash
-pip install imgconv-1.2.0-py3-none-any.whl
+pip install imgconv-1.3.0-py3-none-any.whl
 ```
 
 **方式三:从 GitHub Release 下载源码包(sdist)安装**
 
 ```bash
-pip install imgconv-1.2.0.tar.gz
+pip install imgconv-1.3.0.tar.gz
 ```
+
+**方式四:从 GitHub Release 下载 Nuitka onedir 压缩包(免 Python 环境,v1.3.0)**
+
+Release 附件提供三平台(Python 3.11 构建)的独立可执行目录压缩包,命名规则 `imgconv-<version>-<os>-<arch>.zip`(如 `imgconv-1.3.0-windows-x64.zip`、`imgconv-1.3.0-linux-x64.zip`、`imgconv-1.3.0-macos-x64.zip`):
+
+```bash
+unzip imgconv-1.3.0-windows-x64.zip
+imgconv/imgconv.exe --version    # Linux/macOS: imgconv/imgconv --version
+```
+
+- onedir 默认内置 OCR 推理库(onnxruntime / OpenCV),解压即用,**绝不内嵌任何 OCR 模型文件**(`.onnx` / `.pdmodel` / `.pdiparams`),也不包含 Python 运行时与虚拟环境。
+- 首次使用 `--ocr` 时自动下载锁定版本的 PP-OCRv4 mobile 模型到用户缓存目录(逐文件大小 + SHA-256 校验;Windows `%LOCALAPPDATA%\imgconv\models\ocr`、macOS `~/Library/Caches/imgconv/models/ocr`、Linux `$XDG_CACHE_HOME/imgconv/models/ocr`,缺省 `~/.cache/imgconv/models/ocr`);
+- 离线环境可用 `--ocr-model-dir <目录>` 指定本地模型目录(需含非空 `det.onnx` / `cls.onnx` / `rec.onnx` / `dict.txt`),不走网络。
 
 安装后验证:
 
 ```bash
 imgconv --version
-# 1.2.0
+# 1.3.0
+# Copyright (c) 2026 冰宁科技（北京）有限责任公司, Bingning Technology (Beijing) Co., Ltd. All Rights Reserved.
 ```
 
 > Windows 提示:若 pip 警告 `The script imgconv.exe is installed in ... which is not on PATH`,请把该 Scripts 目录加入 PATH,或改用 `python -m imgconv...` 所在环境直接运行 `imgconv`。
 
-**运行时依赖说明**:Pillow、pillow-heif(HEIC 解码,v1.1.0 起)、svglib + reportlab(SVG 栅格化,v1.1.0 起)、opencv-python-headless(扫描预处理,v1.2.0 起)。
+**运行时依赖说明**:Pillow、pillow-heif(HEIC 解码,v1.1.0 起)、svglib + reportlab(SVG 栅格化,v1.1.0 起)、opencv-python-headless(扫描预处理,v1.2.0 起)、onnxruntime(OCR 推理,v1.3.0 起)。
 
 - Windows / macOS:全部依赖均有预编译 wheel,`pip install` 直接完成。
 - Linux:svglib 的传递依赖 pycairo 无预编译 wheel(需源码编译),安装前先装系统 Cairo 开发库——Ubuntu/Debian:`sudo apt-get install -y libcairo2-dev pkg-config`(本项目 CI 即此配置);装好后 `pip install` 一次编译,之后运行不再依赖编译环境。opencv-python-headless 各平台均有预编译 wheel,无额外系统依赖(headless 版不带 GUI 组件,服务器环境友好)。
 
-> 说明:不启用任何扫描预处理开关时,opencv 相关代码完全不被加载(延迟导入),只用基础转换时无需关心该依赖的加载开销。
+> 说明:不启用任何扫描预处理开关时,opencv 相关代码完全不被加载(延迟导入);同理不启用 `--ocr` 时 onnxruntime / numpy 也不加载,只用基础转换时无需关心这些依赖的加载开销。
 
 ## 3. 快速上手与常用示例
 
@@ -148,7 +162,7 @@ imgconv -i images -o converted_top -f jpg --no-recursive  # 仅处理第一层
 imgconv -i images -o converted_r -f jpg --report report.json
 ```
 
-`report.json` 为 UTF-8 JSON(缩进 2),包含 `total / success_count / failed_count / skipped_count / records`,每条 record 含 `src / dst / status / duration_ms / out_size / reason / steps / src_dpi_default`(v1.2.0 新增:`steps` 为六步预处理记录,仅启用任一扫描开关时非空;`src_dpi_default` 仅在实际用到平台兜底 DPI 时非空,见 §3.9)。单文件转换同样可用 `--report`(产出单记录报告);报告写出失败按致命错误处理(退出码 3)。
+`report.json` 为 UTF-8 JSON(缩进 2),包含 `total / success_count / failed_count / skipped_count / records`,每条 record 含 `src / dst / status / duration_ms / out_size / reason / steps / src_dpi_default / ocr_status / ocr_chars`(v1.2.0 新增:`steps` 为六步预处理记录,仅启用任一扫描开关时非空;`src_dpi_default` 仅在实际用到平台兜底 DPI 时非空,见 §3.9;v1.3.0 新增:`ocr_status` / `ocr_chars` 记录 OCR 结果,见 §3.11)。单文件转换同样可用 `--report`(产出单记录报告);报告写出失败按致命错误处理(退出码 3);报告 JSON 与 stdout 汇总不含版权声明。
 
 ### 3.7 多帧输入(见第 5 节 --frames)
 
@@ -220,15 +234,44 @@ imgconv -i page.png -o output -f png --bw                       # 1-bit 黑白(O
 - **steps 入报告**:`--report` JSON 每条记录含 `steps`(六步的 name/status/detail,仅启用任一开关时出现;未启用为 `null`),与 `src_dpi_default` 同为 v1.2.0 新增字段。
 - 全部开关对 SVG 字节透传接受并忽略;`--frames all` / `--pdf-merge` 逐帧 / 逐页应用;重采样(若同时指定 `--dpi`)位于全部预处理之后。
 
+### 3.11 OCR 双层可搜索 PDF(`--ocr` / `--ocr-lang` / `--ocr-model-dir`,v1.3.0)
+
+将扫描件 / 文字图片转换为"原图 + 不可见可搜索文字层"的双层 PDF:原图像素与现有 PDF 链路完全一致,识别出的文字以渲染模式 3(`3 Tr`,不可见但可选中 / 搜索 / 复制)叠加在同一页,坐标与最终栅格 1:1 对齐。
+
+```bash
+imgconv -i doc.png -o output -f pdf --ocr                       # 中文+英文(默认 ch)
+imgconv -i doc_en.png -o output -f pdf --ocr --ocr-lang en      # 英文
+imgconv -i doc.png -o output -f pdf --ocr --ocr-model-dir D:/models/ppocrv4_mobile_ch  # 离线模型
+imgconv -i pages -o output -f pdf --ocr --pdf-merge             # 批量合并为单个可搜索多页 PDF
+```
+
+要点:
+
+- **仅 `-f pdf` 有效**:`--ocr` 配其他目标格式为参数错误(退出码 2);未加 `--ocr` 时 `--ocr-lang` / `--ocr-model-dir` 接受但不生效(零开销,输出与不指定时逐字节一致)。
+- **语言**:`--ocr-lang ch`(默认,中英文混合)或 `en`(英文);其他值退出码 2。
+- **模型与缓存**:PP-OCRv4 mobile ONNX 模型(det / cls / rec + dict)不随 wheel 或 onedir 内嵌;缺省从 HuggingFace → ModelScope 下载锁定版本到用户缓存并校验大小 + SHA-256;`--ocr-model-dir` 为严格离线模式(缺文件直接失败,不联网下载)。
+- **引擎与延迟导入**:进程内按 `(语言, 模型目录)` 单例缓存;onnxruntime / numpy / cv2 延迟导入,未用 `--ocr` 的基础转换不加载。
+- **与预处理 / DPI 正交**:OCR 始终作用于流水线的**最终栅格**(扫描预处理 → 透明合成 → DPI 重采样之后),文字坐标按最终像素映射到 PDF 页面点;`--pdf-merge` 两遍流程逐页 OCR 并各自叠加文字层,不重复推理。
+- **结果映射**:识别为空写合法空文字层并报 `ocr-empty`(不算失败);模型 / 推理异常按单文件失败隔离并报 `failed`(批量不中断)。
+- **报告字段**:`--report` JSON 每条记录新增 `ocr_status`(`applied` / `ocr-empty` / `failed`,未启用为 `null`)与 `ocr_chars`(识别字符数,未启用为 0)。
+
+### 3.12 统一版权声明(v1.3.0)
+
+- `imgconv --version`:stdout 输出两行——版本号 + 版权声明。
+- `imgconv --help`:版权声明作为 epilog 原样位于帮助末尾(stdout)。
+- 任意转换运行(单文件 / 批量、成功 / 部分失败 / 失败):stderr 恰好输出一行版权声明;参数错误(退出码 2)不输出;stdout 与 `--report` JSON 保持机器可读、不含声明。
+- 常量唯一来源:`imgconv.COPYRIGHT_NOTICE`;CLI 与构建脚本只引用该常量,不重复硬编码。
+
 ## 4. CLI 参数完整表
 
-以下为 `imgconv --help` 在 v1.2.0 的实际输出(以此为准):
+以下为 `imgconv --help` 在 v1.3.0 的实际输出(以此为准):
 
 ```text
 usage: imgconv [-h] [--version] [-i INPUT] [-o OUTPUT]
                [-f {bmp,png,jpg,webp,tiff,gif,svg,pdf}] [-q 1-100]
                [--lossless] [--bg HEX] [--force] [--overwrite] [--report PATH]
                [--frames {first,all}] [--svg-scale FLOAT] [--pdf-merge]
+               [--ocr] [--ocr-lang {ch,en}] [--ocr-model-dir PATH]
                [--dpi 1-2400] [--src-dpi 1-2400] [--perspective]
                [--orient MODE] [--deskew] [--trim]
                [--brightness [auto|-100..100]] [--contrast [auto|-100..100]]
@@ -255,6 +298,10 @@ options:
   --frames {first,all}  多帧输入处理:first=仅首帧;all=逐帧导出为 <原名>_frameNNN.<ext>
   --svg-scale FLOAT     SVG 栅格化缩放倍数(仅对 SVG 输入生效),正数,默认 1.0
   --pdf-merge           将本次任务全部成功图片按文件名排序合并为单个多页 PDF(仅 -f pdf 时有效)
+  --ocr                 输出原图+不可见可搜索文字层的双层 PDF(仅 -f pdf 时有效,FR-16)
+  --ocr-lang {ch,en}    OCR 识别语言:ch=中英文(默认),en=英文;未加 --ocr 时接受但不生效
+  --ocr-model-dir PATH  本地离线 OCR
+                        模型目录(det.onnx/cls.onnx/rec.onnx/dict.txt);缺省用用户缓存
   --dpi 1-2400          输出 DPI(1-2400):目标像素=源×目标÷源(LANCZOS 重采样)并按格式写入 DPI
                         元数据;指定后同格式不再默认跳过
   --src-dpi 1-2400      源 DPI 覆盖(1-2400);未指定时取源元数据,无元数据按平台兜底(Win/Linux
@@ -271,6 +318,8 @@ options:
   --bw                  扫描矫正:输出 1-bit 黑白图(Otsu 阈值;与 --grayscale 同用时优先)
   -r, --recursive, --no-recursive
                         递归处理子目录(默认开启);--no-recursive 仅处理第一层(批量模式)
+
+Copyright (c) 2026 冰宁科技（北京）有限责任公司, Bingning Technology (Beijing) Co., Ltd. All Rights Reserved.
 ```
 
 ## 5. --frames:first / all 行为差异
@@ -295,7 +344,7 @@ options:
 | --- | --- |
 | 0 | 全部成功;或全部 skipped;或空扫描计划(failed = 0) |
 | 1 | 部分失败(0 < failed < total;skipped 是"未尝试"而非"失败") |
-| 2 | 参数错误(缺必填参数、`-f` 非法枚举、`-q` 超出 1-100、`--bg` 非 6 位十六进制、`--svg-scale` 非正数、`--pdf-merge` 误用(未配 `-f pdf`)、`--dpi`/`--src-dpi` 超出 1-2400、`--brightness`/`--contrast` 非 auto 且超出 -100..100、`--orient` 非法枚举等) |
+| 2 | 参数错误(缺必填参数、`-f` 非法枚举、`-q` 超出 1-100、`--bg` 非 6 位十六进制、`--svg-scale` 非正数、`--pdf-merge` 误用(未配 `-f pdf`)、`--ocr` 误用(未配 `-f pdf`)、`--ocr-lang` 非 `ch`/`en`、`--dpi`/`--src-dpi` 超出 1-2400、`--brightness`/`--contrast` 非 auto 且超出 -100..100、`--orient` 非法枚举等) |
 | 3 | 全部失败(failed = total > 0);输入路径不存在;`--report` 写出失败;`--pdf-merge` 合并中途失败(交付物未落地)等致命错误;单文件转换失败 |
 
 批量失败时控制台逐行输出 `失败:<文件>: <原因>`,原因同时写入 JSON 报告的 `reason` 字段。
@@ -333,15 +382,16 @@ imgconv -i only_txt -o txt_out -f png     # 仅非图片文件 -> 全部跳过 -
 仓库内置与 GitHub Actions 同源的一键门禁(ADR-07:命令表唯一来源 `ci_local.py`,工作流仅调用它):
 
 ```bash
-python ci_local.py              # 四阶段全跑:① ruff ② black ③ pytest+覆盖率(≥85%) ④ build 冒烟
-python ci_local.py --fast       # 首个失败阶段后立即停止,后续不再执行
-python ci_local.py --skip-build # 跳过阶段④(CI 矩阵 job 用于提速;build 冒烟由独立 job 承担)
+python ci_local.py                  # 四阶段全跑:① ruff ② black ③ pytest+覆盖率(≥85%) ④ build 冒烟
+python ci_local.py --fast           # 首个失败阶段后立即停止,后续不再执行
+python ci_local.py --skip-build     # 跳过阶段④(CI 矩阵 job 用于提速;build 冒烟由独立 job 承担)
+python ci_local.py --with-nuitka    # 追加阶段⑤:Nuitka onedir 构建 + 无 Python 干净目录冒烟
 ```
 
-行为:默认跑完全部阶段不中断;逐阶段输出 ✅/❌ 与失败详情;结束打印汇总表;任一阶段失败则退出码非 0。阶段④为构建冒烟:`python -m build --wheel` → 安装至临时 venv → `imgconv --version`。
+行为:默认跑完全部阶段不中断;逐阶段输出 ✅/❌ 与失败详情;结束打印汇总表;任一阶段失败则退出码非 0。阶段④为构建冒烟:`python -m build --wheel` → 安装至临时 venv → `imgconv --version`。阶段⑤(`--with-nuitka`,可选)执行 `python build_notika.py --clean --smoke`,产物位于 `dist/imgconv/`(Windows 含 `imgconv.exe`,Linux/macOS 为 `imgconv`),冒烟自动查找本地 OCR 模型(`--model-dir` > `IMGCONV_OCR_MODEL_DIR` > `build/ocr_models/ch|en` > 用户缓存)。
 
-`tag v*` 推送会额外触发 Release 工作流:先跑完整四阶段门禁,全绿后构建 wheel + sdist 并挂到对应 GitHub Release 附件(不发布 PyPI)。
+`tag v*` 推送触发 Release 工作流:release job 跑完整四阶段门禁并构建 wheel + sdist;nuitka job 在 ubuntu / windows / macos 三平台(Python 3.11)构建 onedir,模型经 `actions/cache`(key 为锁定模型清单的 SHA-256)按需准备并通过 `--ocr-model-dir` 传入干净目录冒烟,校验产物不内嵌模型文件后打包为 `imgconv-<version>-<os>-<arch>.zip`;publish job 汇总 wheel、sdist 与三平台 zip 后一次性创建 GitHub Release(不发布 PyPI)。
 
 ---
 
-本文档对应 v1.2.0;示例命令在 Windows 11 + Python 3.11(Pillow 11.3.0)实测通过,样例图为运行时临时生成。
+本文档对应 v1.3.0;示例命令在 Windows 11 + Python 3.11(Pillow 11.3.0)实测通过,样例图为运行时临时生成。

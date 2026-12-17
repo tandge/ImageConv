@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "imgconv"
-version = "1.2.0"
+version = "1.3.0"
 description = "ImageConv: command-line image format converter (HEIC/SVG input; BMP/PNG/JPG/WEBP/TIFF/GIF/SVG/PDF output)"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
