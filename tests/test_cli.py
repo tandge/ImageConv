@@ -4,18 +4,25 @@ T-001 established ``--version``/``--help``; T-007 adds the full PRD 4.2
 argument surface, the single-file conversion flow and the exit-code contract
 (AC-07: ``--help`` documents every parameter, invalid parameters exit 2;
 ARCHITECTURE.md section 6: 0 success / 2 parameter error / 3 file failure in
-this task).  All samples come from the conftest.py factories generated at
-runtime; no binary fixtures are committed.
+this task).  T-029 adds FR-17 / AC-32 (ADR-23): one verbatim
+``COPYRIGHT_NOTICE`` on stderr per convert run (including partial-failure
+batches), on stdout for ``--version`` and at the bottom of ``--help``,
+while ``--report`` JSON and stdout summaries stay notice-free.
+All samples come from the conftest.py factories generated at runtime; no
+binary fixtures are committed.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
 import sys
 
 import pytest
 from PIL import Image
 
 import imgconv
+import imgconv.cli.main as cli_main
 from imgconv.cli.main import _reconfigure_stdio, main
 from imgconv.core.errors import FileSystemError
 from imgconv.core.loader import load_image
@@ -25,13 +32,21 @@ from imgconv.core.loader import load_image
 
 def test_version_prints_package_version(capsys):
     exit_code = main(["--version"])
+    captured = capsys.readouterr()
     assert exit_code == 0
-    assert capsys.readouterr().out.strip() == imgconv.__version__
+    # T-029 / FR-17: stdout carries the version line + COPYRIGHT_NOTICE line.
+    assert captured.out.splitlines() == [imgconv.__version__, imgconv.COPYRIGHT_NOTICE]
+    assert captured.err == ""
 
 
 def test_help_exits_success(capsys):
     assert main(["--help"]) == 0
-    assert "usage:" in capsys.readouterr().out.lower()
+    captured = capsys.readouterr()
+    assert "usage:" in captured.out.lower()
+    # T-029 / FR-17: epilog sits at the bottom of --help on stdout verbatim.
+    assert imgconv.COPYRIGHT_NOTICE in captured.out.splitlines()
+    assert captured.out.rstrip("\n").endswith(imgconv.COPYRIGHT_NOTICE)
+    assert captured.err == ""
 
 
 # --- AC-07: help completeness & parameter validation (exit 2) -----------------
@@ -346,3 +361,99 @@ def test_help_documents_m6_ocr_parameters_and_constraints(capsys):
     assert "仅 -f pdf 时有效" in out and "ch" in out and "en" in out
     assert main(["-i", "x.png", "-o", "o", "-f", "png", "--ocr"]) == 2
     assert main(["-i", "x.png", "-o", "o", "-f", "pdf", "--ocr-lang", "de"]) == 2
+
+
+# --- AC-32 / FR-17 (T-029, ADR-23): unified CLI copyright notice ---------------
+
+
+def test_copyright_notice_is_verbatim_single_source():
+    expected = (
+        "Copyright (c) 2026 冰宁科技（北京）有限责任公司, "
+        "Bingning Technology (Beijing) Co., Ltd. All Rights Reserved."
+    )
+    assert imgconv.COPYRIGHT_NOTICE == expected
+    assert len(imgconv.COPYRIGHT_NOTICE.encode("utf-8")) > len(expected)
+    # cli/main.py must reference the constant, never a hardcoded copy
+    assert expected not in inspect.getsource(cli_main)
+
+
+def test_convert_success_prints_copyright_once_to_stderr(make_image, tmp_path, capsys):
+    src = make_image("PNG")
+    assert main(["-i", str(src), "-o", str(tmp_path / "out"), "-f", "jpg"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [imgconv.COPYRIGHT_NOTICE]
+    assert imgconv.COPYRIGHT_NOTICE not in captured.out
+    assert "已转换" in captured.out
+
+
+def test_batch_all_success_prints_copyright_once_to_stderr(tmp_path, capsys):
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(in_dir / "a.png")
+    Image.new("RGB", (8, 8), (4, 5, 6)).save(in_dir / "b.png")
+    assert main(["-i", str(in_dir), "-o", str(tmp_path / "out"), "-f", "jpg"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == [imgconv.COPYRIGHT_NOTICE]
+    assert imgconv.COPYRIGHT_NOTICE not in captured.out
+    assert "成功 2 / 失败 0 / 跳过 0" in captured.out
+
+
+def test_convert_partial_failure_prints_copyright_once_to_stderr(make_mixed_tree, tmp_path, capsys):
+    tree = make_mixed_tree()
+    assert main(["-i", str(tree), "-o", str(tmp_path / "out"), "-f", "webp"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err.count(imgconv.COPYRIGHT_NOTICE) == 1
+    assert imgconv.COPYRIGHT_NOTICE not in captured.out
+    assert "成功 3 / 失败 1" in captured.out
+
+
+def test_convert_single_failure_prints_copyright_once_to_stderr(
+    make_corrupt_image, tmp_path, capsys
+):
+    src = make_corrupt_image()
+    assert main(["-i", str(src), "-o", str(tmp_path / "out"), "-f", "png"]) == 3
+    captured = capsys.readouterr()
+    assert captured.err.count(imgconv.COPYRIGHT_NOTICE) == 1
+    assert imgconv.COPYRIGHT_NOTICE not in captured.out
+
+
+def test_report_json_and_stdout_exclude_copyright_notice(make_mixed_tree, tmp_path, capsys):
+    tree = make_mixed_tree()
+    report_path = tmp_path / "report.json"
+    assert (
+        main(
+            [
+                "-i",
+                str(tree),
+                "-o",
+                str(tmp_path / "out"),
+                "-f",
+                "webp",
+                "--report",
+                str(report_path),
+            ]
+        )
+        == 1
+    )
+    captured = capsys.readouterr()
+    assert captured.err.count(imgconv.COPYRIGHT_NOTICE) == 1
+    raw_json = report_path.read_text(encoding="utf-8")
+    assert imgconv.COPYRIGHT_NOTICE not in raw_json
+    assert "冰宁科技" not in raw_json
+    json.loads(raw_json)  # still pure machine-readable JSON
+    assert imgconv.COPYRIGHT_NOTICE not in captured.out
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-i", "x.png", "-o", "out", "-f", "xyz"],
+        ["-i", "x.png", "-f", "png"],
+        ["-i", "x.png", "-o", "out", "-f", "png", "--ocr"],
+    ],
+)
+def test_param_error_exit_2_does_not_pollute_stdout(argv, capsys):
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""  # no summary / copyright leaked onto stdout
+    assert "error:" in captured.err.lower()
