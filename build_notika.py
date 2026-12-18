@@ -13,6 +13,9 @@ r"""ImageConv Nuitka onedir 构建与冒烟脚本(T-030, FR-18, ADR-24, AC-33/34
 - 构建前预检 Python >=3.10,<3.13、Nuitka 可用性与平台 C 编译器
   (Windows: MSVC cl / Visual Studio Build Tools(vswhere) 或 MinGW64 gcc;
   Linux: gcc/clang; macOS: clang), 缺失时给出安装指引并非 0 退出;
+- macOS 兼容: 构建前为 onnxruntime 版本化 dylib 补建 @rpath 自身别名,
+  并通过 ``--user-plugin`` 启用 nuitka_macos_plugin.py, 允许 Nuitka 收集
+  pycairo 链接的 Homebrew dylib(规避 Nuitka 2.8.x macOS 依赖扫描缺陷);
 - ``--smoke`` 将产物拷贝至无 Python/venv 的干净目录, 实测 ``--version`` /
   ``--help`` / PNG→JPG / ``-f pdf --ocr --ocr-model-dir`` 双层 PDF。
 
@@ -37,6 +40,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
 ENTRY_POINT = SRC_DIR / "imgconv" / "cli" / "main.py"
+MACOS_USER_PLUGIN = REPO_ROOT / "nuitka_macos_plugin.py"
 APP_NAME = "imgconv"
 MODEL_SUFFIXES = (".onnx", ".pdmodel", ".pdiparams")
 REQUIRED_MODEL_FILES = ("det.onnx", "cls.onnx", "rec.onnx", "dict.txt")
@@ -61,6 +65,7 @@ __all__ = [
     "find_local_model_dir",
     "main",
     "run_smoke",
+    "MACOS_USER_PLUGIN",
 ]
 
 
@@ -235,6 +240,10 @@ def build_nuitka_command(
         # 避免陈旧的 depends.exe 缓存漏拷 conda Library/bin 下的 ffi.dll 等依赖,
         # 缺失会导致运行时 import ctypes/numpy 触发 0xC0000409 快速失败。
         cmd.append("--force-dll-dependency-cache-update")
+    if sys.platform == "darwin":
+        # pycairo 的 sdist 在 macOS runner 上链接 Homebrew libcairo;
+        # 允许 Nuitka 收集 Python 目录之外的 dylib(详见插件文件说明)。
+        cmd.append(f"--user-plugin={MACOS_USER_PLUGIN}")
     cmd.append(str(entry_point))
     return cmd
 
@@ -250,9 +259,7 @@ def _read_macho_dylib_id(path: Path) -> str | None:
             header = handle.read(32)
             if len(header) < 32:
                 return None
-            magic, _cpu, _sub, _ftype, ncmds, sizeofcmds = struct.unpack_from(
-                "<IiiIII", header, 0
-            )
+            magic, _cpu, _sub, _ftype, ncmds, sizeofcmds = struct.unpack_from("<IiiIII", header, 0)
             if magic != _MACHO_MAGIC_64_LE:
                 return None
             payload = handle.read(min(sizeofcmds, 4 * 1024 * 1024))
@@ -536,11 +543,7 @@ def run_smoke(app_dir: Path, model_dir: Path | None = None) -> None:
             work,
         )
         pdf_path = ocr_out / "doc.pdf"
-        if (
-            pdf.returncode != 0
-            or not pdf_path.is_file()
-            or COPYRIGHT_NOTICE not in pdf.stderr
-        ):
+        if pdf.returncode != 0 or not pdf_path.is_file() or COPYRIGHT_NOTICE not in pdf.stderr:
             raise BuildError(
                 f"冒烟 --ocr PDF 失败(exit={pdf.returncode}):\n{pdf.stdout}\n{pdf.stderr}"
             )

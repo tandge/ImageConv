@@ -7,6 +7,7 @@ default pytest suite uses mocks/temp dirs so the 9-matrix CI never compiles.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import struct
 import subprocess
@@ -232,6 +233,40 @@ def test_nuitka_command_mingw_flag_only_for_windows_gcc(tmp_path, monkeypatch):
     assert "--mingw64" in build_notika.build_nuitka_command(tmp_path, 4, "gcc")
     monkeypatch.setattr(build_notika.sys, "platform", "linux")
     assert "--mingw64" not in build_notika.build_nuitka_command(tmp_path, 4, "gcc")
+
+
+def test_nuitka_command_adds_macos_user_plugin_only_on_darwin(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika.sys, "platform", "darwin")
+    cmd = build_notika.build_nuitka_command(tmp_path, 4, "clang")
+    assert f"--user-plugin={build_notika.MACOS_USER_PLUGIN}" in cmd
+    assert build_notika.MACOS_USER_PLUGIN.is_file()
+
+    monkeypatch.setattr(build_notika.sys, "platform", "linux")
+    cmd = build_notika.build_nuitka_command(tmp_path, 4, "gcc")
+    assert not any(flag.startswith("--user-plugin=") for flag in cmd)
+
+
+def test_macos_user_plugin_allows_cairo_outside_dependencies():
+    spec = importlib.util.spec_from_file_location(
+        "nuitka_macos_plugin", build_notika.MACOS_USER_PLUGIN
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.ImgconvMacOSDylibPlugin.plugin_name == "imgconv-macos-dylibs"
+    module.patch_dll_files_plugin()
+
+    from nuitka.plugins.standard.DllFilesPlugin import NuitkaPluginDllFiles
+
+    class FakeName:
+        def __init__(self, value):
+            self.value = value
+
+        def asString(self):
+            return self.value
+
+    for name in ("cairo", "cairo._cairo", "rlpycairo", "rlpycairo.foo"):
+        assert NuitkaPluginDllFiles.decideAllowOutsideDependencies(object(), FakeName(name)) is True
 
 
 def _fake_macho_dylib(dylib_id: str) -> bytes:
