@@ -8,6 +8,7 @@ default pytest suite uses mocks/temp dirs so the 9-matrix CI never compiles.
 from __future__ import annotations
 
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -231,6 +232,63 @@ def test_nuitka_command_mingw_flag_only_for_windows_gcc(tmp_path, monkeypatch):
     assert "--mingw64" in build_notika.build_nuitka_command(tmp_path, 4, "gcc")
     monkeypatch.setattr(build_notika.sys, "platform", "linux")
     assert "--mingw64" not in build_notika.build_nuitka_command(tmp_path, 4, "gcc")
+
+
+def _fake_macho_dylib(dylib_id: str) -> bytes:
+    raw = dylib_id.encode("utf-8") + b"\0"
+    cmdsize = (24 + len(raw) + 7) & ~7
+    command = struct.pack("<IIIIII", build_notika._LC_ID_DYLIB, cmdsize, 24, 0, 0x10000, 0x10000)
+    payload = command + raw + b"\0" * (cmdsize - len(command) - len(raw))
+    header = struct.pack(
+        "<IiiIIIII", build_notika._MACHO_MAGIC_64_LE, 0x0100000C, 0, 6, 1, len(payload), 0, 0
+    )
+    return header + payload
+
+
+def test_macos_onnxruntime_dylib_alias_created(tmp_path):
+    capi = tmp_path / "onnxruntime" / "capi"
+    capi.mkdir(parents=True)
+    dylib = capi / "libonnxruntime.1.32.0.dylib"
+    dylib.write_bytes(_fake_macho_dylib("@rpath/libonnxruntime.1.dylib"))
+
+    created = build_notika.ensure_macos_onnxruntime_dylib_aliases(capi)
+    alias = capi / "libonnxruntime.1.dylib"
+    assert created == [alias]
+    assert alias.exists() and alias.read_bytes() == dylib.read_bytes()
+    # Idempotent: a second pass sees the alias and leaves it alone.
+    assert build_notika.ensure_macos_onnxruntime_dylib_aliases(capi) == []
+
+    # Non-Mach-O files and self-matching IDs create no aliases.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "libbroken.dylib").write_bytes(b"not macho")
+    (other / "libsame.dylib").write_bytes(_fake_macho_dylib("@rpath/libsame.dylib"))
+    (other / "libloader.dylib").write_bytes(_fake_macho_dylib("@loader_path/libloader.dylib"))
+    assert build_notika.ensure_macos_onnxruntime_dylib_aliases(other) == []
+    assert build_notika.ensure_macos_onnxruntime_dylib_aliases(tmp_path / "missing") == []
+
+
+def test_main_prepares_macos_dylib_alias_before_nuitka(tmp_path, monkeypatch):
+    capi = tmp_path / "onnxruntime" / "capi"
+    capi.mkdir(parents=True)
+    (capi / "libonnxruntime.1.32.0.dylib").write_bytes(
+        _fake_macho_dylib("@rpath/libonnxruntime.1.dylib")
+    )
+    monkeypatch.setattr(build_notika, "check_nuitka", lambda: None)
+    monkeypatch.setattr(build_notika, "detect_c_compiler", lambda: "clang")
+    monkeypatch.setattr(build_notika.sys, "platform", "darwin")
+    monkeypatch.setattr(build_notika, "_onnxruntime_capi_dir", lambda: capi)
+    alias_state: dict[str, bool] = {}
+
+    def fake_run(cmd, **kwargs):
+        alias_state["exists"] = (capi / "libonnxruntime.1.dylib").exists()
+        (tmp_path / "out" / "main.dist").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "out" / "main.dist" / "imgconv").write_bytes(b"bin")
+        return _ok()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert build_notika.main(["--output-dir", str(tmp_path / "out"), "--jobs", "2"]) == 0
+    assert alias_state == {"exists": True}
 
 
 def test_clean_artifacts_only_removes_product_dirs(tmp_path):

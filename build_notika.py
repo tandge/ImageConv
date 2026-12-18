@@ -23,9 +23,11 @@ r"""ImageConv Nuitka onedir 构建与冒烟脚本(T-030, FR-18, ADR-24, AC-33/34
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,7 @@ __all__ = [
     "clean_artifacts",
     "detect_c_compiler",
     "detect_msvc_version",
+    "ensure_macos_onnxruntime_dylib_aliases",
     "find_embedded_models",
     "find_local_model_dir",
     "main",
@@ -234,6 +237,81 @@ def build_nuitka_command(
         cmd.append("--force-dll-dependency-cache-update")
     cmd.append(str(entry_point))
     return cmd
+
+
+_MACHO_MAGIC_64_LE = 0xFEEDFACF
+_LC_ID_DYLIB = 0x0D
+
+
+def _read_macho_dylib_id(path: Path) -> str | None:
+    """读取 Mach-O 64 位小端 dylib 的 LC_ID_DYLIB(即自身 install name)。"""
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(32)
+            if len(header) < 32:
+                return None
+            magic, _cpu, _sub, _ftype, ncmds, sizeofcmds = struct.unpack_from(
+                "<IiiIII", header, 0
+            )
+            if magic != _MACHO_MAGIC_64_LE:
+                return None
+            payload = handle.read(min(sizeofcmds, 4 * 1024 * 1024))
+    except OSError:
+        return None
+    offset = 0
+    for _ in range(ncmds):
+        if offset + 12 > len(payload):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", payload, offset)
+        if cmdsize < 12 or offset + cmdsize > len(payload):
+            break
+        if cmd == _LC_ID_DYLIB:
+            str_off = struct.unpack_from("<I", payload, offset + 8)[0]
+            if str_off < cmdsize:
+                raw = payload[offset + str_off : offset + cmdsize].split(b"\0", 1)[0]
+                return raw.decode("utf-8", "replace")
+        offset += cmdsize
+    return None
+
+
+def _onnxruntime_capi_dir() -> Path | None:
+    """定位当前解释器已安装 onnxruntime 的 capi 目录(不触发实际导入)。"""
+    try:
+        spec = importlib.util.find_spec("onnxruntime")
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    return Path(list(spec.submodule_search_locations)[0]) / "capi"
+
+
+def ensure_macos_onnxruntime_dylib_aliases(capi_dir: Path) -> list[Path]:
+    """为 onnxruntime 版本化 dylib 补齐 @rpath 自身别名(Nuitka 2.8 macOS 兼容)。
+
+    onnxruntime >=1.32 的 macOS wheel 只带 ``libonnxruntime.1.32.0.dylib``,
+    其 LC_ID_DYLIB 却是 ``@rpath/libonnxruntime.1.dylib`` 且未附同名链接;
+    Nuitka 2.8.x 的依赖扫描按 @rpath 找不到别名会直接 FATAL 退出。补建
+    符号链接(不可用时退回复制)后 Nuitka 可正常解析依赖并完成 onedir 打包。
+    """
+    created: list[Path] = []
+    if not capi_dir.is_dir():
+        return created
+    for dylib in sorted(capi_dir.glob("lib*.dylib")):
+        dylib_id = _read_macho_dylib_id(dylib)
+        if not dylib_id or not dylib_id.startswith(("@rpath/", "@loader_path/")):
+            continue
+        alias_name = dylib_id.rsplit("/", 1)[-1]
+        if not alias_name.endswith(".dylib"):
+            continue
+        alias = capi_dir / alias_name
+        if alias == dylib or alias.exists():
+            continue
+        try:
+            os.symlink(dylib.name, alias)
+        except OSError:
+            shutil.copy2(dylib, alias)
+        created.append(alias)
+    return created
 
 
 # Nuitka standalone 的 .dist 目录默认按入口脚本名(main.dist)或 output-filename 命名
@@ -544,6 +622,11 @@ def main(argv: list[str] | None = None) -> int:
         jobs = args.jobs or int(os.environ.get("IMGCONV_NUITKA_JOBS") or (os.cpu_count() or 4))
         if jobs < 1:
             raise BuildError(f"--jobs 必须为正整数, 收到 {jobs}")
+        if sys.platform == "darwin":
+            capi_dir = _onnxruntime_capi_dir()
+            if capi_dir is not None:
+                for alias in ensure_macos_onnxruntime_dylib_aliases(capi_dir):
+                    print(f"[prepare] 已创建 onnxruntime dylib 别名: {alias}")
         command = build_nuitka_command(output_dir, jobs, compiler, msvc_version=msvc_version)
         env = _nuitka_env()
         compiler_label = f"{compiler} ({msvc_version})" if msvc_version else compiler
