@@ -246,7 +246,7 @@ def test_nuitka_command_adds_macos_user_plugin_only_on_darwin(tmp_path, monkeypa
     assert not any(flag.startswith("--user-plugin=") for flag in cmd)
 
 
-def test_macos_user_plugin_allows_cairo_outside_dependencies():
+def test_macos_user_plugin_allows_cairo_outside_dependencies(monkeypatch):
     spec = importlib.util.spec_from_file_location(
         "nuitka_macos_plugin", build_notika.MACOS_USER_PLUGIN
     )
@@ -254,9 +254,19 @@ def test_macos_user_plugin_allows_cairo_outside_dependencies():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.ImgconvMacOSDylibPlugin.plugin_name == "imgconv-macos-dylibs"
-    module.patch_dll_files_plugin()
 
-    from nuitka.plugins.standard.DllFilesPlugin import NuitkaPluginDllFiles
+    from nuitka.plugins import Plugins as plugins_module
+
+    class FakeDllFilesPlugin:
+        plugin_name = "dll-files"
+
+        def decideAllowOutsideDependencies(self, module_name):
+            return None
+
+    fake = FakeDllFilesPlugin()
+    monkeypatch.setattr(plugins_module, "getActivePlugins", lambda: [fake])
+    module.patch_dll_files_plugin()
+    module.patch_dll_files_plugin()  # idempotent
 
     class FakeName:
         def __init__(self, value):
@@ -266,7 +276,41 @@ def test_macos_user_plugin_allows_cairo_outside_dependencies():
             return self.value
 
     for name in ("cairo", "cairo._cairo", "rlpycairo", "rlpycairo.foo"):
-        assert NuitkaPluginDllFiles.decideAllowOutsideDependencies(object(), FakeName(name)) is True
+        assert FakeDllFilesPlugin.decideAllowOutsideDependencies(fake, FakeName(name)) is True
+    assert FakeDllFilesPlugin.decideAllowOutsideDependencies(fake, FakeName("numpy")) is None
+
+
+def test_macos_user_plugin_patches_registered_dll_files_class(monkeypatch):
+    # Nuitka loads standard plugins under bare module names (``DllFilesPlugin``),
+    # so importing ``nuitka.plugins.standard.DllFilesPlugin`` would patch a
+    # different class object; the plugin must patch the registered class.
+    spec = importlib.util.spec_from_file_location(
+        "nuitka_macos_plugin", build_notika.MACOS_USER_PLUGIN
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    from nuitka.plugins import Plugins as plugins_module
+
+    plugins_module.loadPlugins()
+    registered_class = plugins_module.plugin_name2plugin_classes["dll-files"][0]
+    original = registered_class.decideAllowOutsideDependencies
+    monkeypatch.setattr(registered_class, "decideAllowOutsideDependencies", original)
+    monkeypatch.setattr(plugins_module, "getActivePlugins", lambda: [])
+
+    module.patch_dll_files_plugin()
+    assert registered_class.decideAllowOutsideDependencies is not original
+
+    class FakeName:
+        def __init__(self, value):
+            self.value = value
+
+        def asString(self):
+            return self.value
+
+    assert (
+        registered_class.decideAllowOutsideDependencies(object(), FakeName("cairo._cairo")) is True
+    )
 
 
 def _fake_macho_dylib(dylib_id: str) -> bytes:

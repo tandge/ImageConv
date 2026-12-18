@@ -16,11 +16,30 @@ from nuitka.plugins.PluginBase import NuitkaPluginBase
 _CAIRO_PACKAGES = ("cairo", "rlpycairo")
 
 
+def _find_dll_files_plugin_class():
+    """Return the live Nuitka dll-files plugin class.
+
+    Nuitka loads standard plugins under bare module names (``DllFilesPlugin``),
+    so importing ``nuitka.plugins.standard.DllFilesPlugin`` would yield a
+    different class object whose patch never takes effect.
+    """
+    from nuitka.plugins import Plugins as plugins_module
+
+    for plugin in plugins_module.getActivePlugins():
+        if getattr(plugin, "plugin_name", None) == "dll-files":
+            return type(plugin)
+    registered = plugins_module.plugin_name2plugin_classes.get("dll-files")
+    if registered is not None:
+        return registered[0]
+    return None
+
+
 def patch_dll_files_plugin() -> None:
     """Allow Nuitka's dll-files plugin to collect Homebrew dylibs for cairo."""
-    from nuitka.plugins.standard.DllFilesPlugin import NuitkaPluginDllFiles
-
-    original = NuitkaPluginDllFiles.decideAllowOutsideDependencies
+    plugin_class = _find_dll_files_plugin_class()
+    if plugin_class is None:
+        return
+    original = plugin_class.decideAllowOutsideDependencies
     if getattr(original, "_imgconv_cairo_outside", False):
         return
 
@@ -30,7 +49,7 @@ def patch_dll_files_plugin() -> None:
         return original(self, module_name)
 
     decideAllowOutsideDependencies._imgconv_cairo_outside = True
-    NuitkaPluginDllFiles.decideAllowOutsideDependencies = decideAllowOutsideDependencies
+    plugin_class.decideAllowOutsideDependencies = decideAllowOutsideDependencies
 
 
 class ImgconvMacOSDylibPlugin(NuitkaPluginBase):
