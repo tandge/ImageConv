@@ -1,0 +1,446 @@
+"""Main window shell (ARCHITECTURE.md §11.2/§11.3; T-GUI-01).
+
+The shell lays out the 64px translucent toolbar (five ``QToolButton`` big
+buttons with non-empty ``InstantPopup`` menus), the grid canvas with its
+empty state, the non-modal :class:`NoticeBar` slot above the status bar and
+the 32px status bar with its five fields.  Native title bar, 1280×800
+default size and 960×600 minimum size follow UI-Spec v1.2.
+
+All five big buttons stay enabled; when the session list is empty the four
+execution groups are disabled inside their menus, while import and OCR
+configuration actions remain available (PRD FR-19 / §11.3).  Business
+handlers (import/process/export/OCR dialogs) are wired in later T-GUI
+tasks; the T-GUI-13 about button/dialog is intentionally absent here.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QAction, QActionGroup, QFont
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QProgressBar,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from imgconv.gui import icons, strings, theme
+from imgconv.gui.dialogs import DialogProvider, NoticeBar, QtDialogProvider
+from imgconv.gui.grid_view import GridView
+from imgconv.gui.models import ImageListModel
+
+__all__ = ["MainWindow", "StatusBar"]
+
+_MODEL_SOURCE_KEYS = {
+    "cache": "status.ocr.cache",
+    "custom": "status.ocr.custom",
+    "env": "status.ocr.env",
+}
+_OCR_LANGS = ("ch", "en")
+_CONVERT_FORMAT_KEYS = (
+    "menu.convert.bmp",
+    "menu.convert.png",
+    "menu.convert.jpg",
+    "menu.convert.webp",
+    "menu.convert.tiff",
+    "menu.convert.gif",
+    "menu.convert.svg",
+)
+_EXECUTION_ACTION_KEYS = (
+    *_CONVERT_FORMAT_KEYS,
+    "menu.convert.pdf_single",
+    "menu.convert.pdf_merge",
+    "menu.ocr.merge",
+    "menu.ocr.single",
+    "menu.process.settings",
+    "menu.restore.selected",
+    "menu.restore.all",
+)
+_ALWAYS_ENABLED_ACTION_KEYS = (
+    "menu.import.file",
+    "menu.import.dir",
+    "menu.convert.pdf",
+    "menu.ocr.lang.ch",
+    "menu.ocr.lang.en",
+    "menu.ocr.model_dir",
+)
+
+
+def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
+    font = QFont()
+    font.setFamilies(list(theme.FONT_FAMILY_LIST))
+    font.setPixelSize(size)
+    font.setWeight(QFont.Weight(weight))
+    if letter_spacing:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing)
+    return font
+
+
+class StatusBar(QWidget):
+    """32px translucent status bar with five fields and a hidden progress area."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("statusBar")
+        self.setFixedHeight(theme.STATUSBAR_HEIGHT)
+        self.setStyleSheet(
+            f"#statusBar {{ background-color: {theme.SURFACE_TRANSLUCENT}; "
+            f"border-top: 1px solid {theme.SEP}; }}"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(theme.STATUSBAR_PADDING_H, 0, theme.STATUSBAR_PADDING_H, 0)
+        layout.setSpacing(theme.STATUS_FIELD_SPACING)
+
+        self._separators: list[QFrame] = []
+        self.total_label = self._make_label("statusTotal")
+        self.selected_label = self._make_label("statusSelected")
+        self.zoom_label = self._make_label("statusZoom")
+        self.ocr_lang_label = self._make_label("statusOcrLang")
+        self.model_label = self._make_label("statusModel")
+
+        for index, label in enumerate(
+            (
+                self.total_label,
+                self.selected_label,
+                self.zoom_label,
+                self.ocr_lang_label,
+                self.model_label,
+            )
+        ):
+            if index:
+                separator = self._make_separator()
+                self._separators.append(separator)
+                layout.addWidget(separator)
+            layout.addWidget(label)
+
+        layout.addStretch(1)
+
+        self.progress_container = QWidget(self)
+        self.progress_container.setObjectName("statusProgress")
+        progress_layout = QHBoxLayout(self.progress_container)
+        progress_layout.setContentsMargins(0, 0, 0, 0)
+        progress_layout.setSpacing(theme.NOTICE_SPACING)
+        self.progress_bar = QProgressBar(self.progress_container)
+        self.progress_bar.setObjectName("statusProgressBar")
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedSize(theme.PROGRESS_BAR_WIDTH, theme.PROGRESS_BAR_HEIGHT)
+        bar_radius = theme.PROGRESS_BAR_HEIGHT // 2
+        self.progress_bar.setStyleSheet(
+            f"QProgressBar {{ background-color: {theme.FILL}; border: none; "
+            f"border-radius: {bar_radius}px; }}"
+            f"QProgressBar::chunk {{ background-color: {theme.ACCENT}; "
+            f"border-radius: {bar_radius}px; }}"
+        )
+        progress_layout.addWidget(self.progress_bar)
+        self.progress_label = self._make_label("statusProgressLabel")
+        progress_layout.addWidget(self.progress_label)
+        self.progress_container.setVisible(False)
+        layout.addWidget(self.progress_container)
+
+        self.set_total(0)
+        self.set_selected(0)
+        self.set_zoom(theme.CELL_DEFAULT)
+        self.set_ocr_lang("ch")
+        self.set_model_source("cache")
+
+    def _make_label(self, object_name: str) -> QLabel:
+        label = QLabel(self)
+        label.setObjectName(object_name)
+        label.setFont(_font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_FOOTNOTE_WEIGHT))
+        label.setStyleSheet(f"color: {theme.LABEL_2};")
+        return label
+
+    def _make_separator(self) -> QFrame:
+        separator = QFrame(self)
+        separator.setObjectName("statusSeparator")
+        separator.setFixedSize(1, theme.SPACE_4 - 2)
+        separator.setStyleSheet(f"background-color: {theme.SEP}; border: none;")
+        return separator
+
+    def set_total(self, total: int) -> None:
+        self.total_label.setText(strings.get("status.total", total=total))
+
+    def set_selected(self, selected: int) -> None:
+        self.selected_label.setText(strings.get("status.selected", selected=selected))
+
+    def set_zoom(self, width: int) -> None:
+        self.zoom_label.setText(strings.get("status.zoom", width=width))
+
+    def set_ocr_lang(self, lang: str) -> None:
+        if lang not in _OCR_LANGS:
+            raise ValueError(f"unsupported OCR language: {lang!r}")
+        self.ocr_lang_label.setText(strings.ocr_lang_status(lang))
+
+    def set_model_source(self, source: str) -> None:
+        try:
+            key = _MODEL_SOURCE_KEYS[source]
+        except KeyError:
+            raise ValueError(f"unsupported OCR model source: {source!r}") from None
+        self.model_label.setText(strings.STRINGS[key])
+
+    def set_progress(self, phase: str, done: int, total: int) -> None:
+        """Show the progress area for *phase* with ``done`` of ``total`` items."""
+        self.progress_label.setText(strings.get(f"status.progress.{phase}", done=done, total=total))
+        upper = max(1, int(total))
+        self.progress_bar.setRange(0, upper)
+        self.progress_bar.setValue(max(0, min(int(done), upper)))
+        self.progress_container.setVisible(True)
+
+    def clear_progress(self) -> None:
+        """Hide the progress area (hidden widgets take no layout space)."""
+        self.progress_container.setVisible(False)
+
+
+class MainWindow(QMainWindow):
+    """Main window skeleton for 冰宁扫描助手 (T-GUI-01)."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        dialog_provider: DialogProvider | None = None,
+        notice_auto_hide_ms: int | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(strings.STRINGS["window.title"])
+        self.resize(*theme.WINDOW_DEFAULT)
+        self.setMinimumSize(QSize(*theme.WINDOW_MIN))
+
+        self.image_model = ImageListModel(self)
+        self.dialog_provider: DialogProvider = (
+            dialog_provider if dialog_provider is not None else QtDialogProvider(self)
+        )
+        self.ocr_lang = "ch"
+        self.ocr_model_dir: Path | None = None
+        self.actions: dict[str, QAction] = {}
+        self.menus: dict[str, QMenu] = {}
+        self.buttons: dict[str, QToolButton] = {}
+        self.tool_buttons: list[QToolButton] = []
+
+        central = QWidget(self)
+        central.setObjectName("centralWidget")
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.toolbar = self._build_toolbar(central)
+        layout.addWidget(self.toolbar)
+
+        self.grid = GridView(central)
+        layout.addWidget(self.grid, 1)
+
+        self.notice_bar = NoticeBar(central, auto_hide_ms=notice_auto_hide_ms)
+        layout.addWidget(self.notice_bar)
+
+        self.status_bar = StatusBar(central)
+        layout.addWidget(self.status_bar)
+
+        self.setCentralWidget(central)
+
+        self.image_model.rowsInserted.connect(self._on_model_changed)
+        self.image_model.rowsRemoved.connect(self._on_model_changed)
+        self.image_model.modelReset.connect(self._on_model_changed)
+        self._update_action_states()
+
+    # --- toolbar and menus -------------------------------------------------
+
+    def _style_menu(self, menu: QMenu) -> None:
+        menu.setObjectName("appMenu")
+        menu.setMinimumWidth(theme.MENU_MIN_WIDTH)
+        menu.setFont(_font(theme.FONT_BODY_SIZE, theme.FONT_BODY_WEIGHT))
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {theme.MENU_MATERIAL}; "
+            f"border: 1px solid {theme.SEP}; border-radius: {theme.MENU_RADIUS}px; "
+            f"padding: {theme.MENU_PADDING}px; }}"
+            f"QMenu::item {{ height: {theme.MENU_ITEM_HEIGHT}px; "
+            f"padding: 0px {theme.MENU_ITEM_PADDING_H}px; "
+            f"border-radius: {theme.MENU_ITEM_RADIUS}px; color: {theme.LABEL}; }}"
+            f"QMenu::item:selected {{ background-color: {theme.ACCENT}; "
+            f"color: {theme.LABEL_ON_ACCENT}; }}"
+            f"QMenu::item:pressed {{ background-color: {theme.ACCENT_PRESSED}; "
+            f"color: {theme.LABEL_ON_ACCENT}; }}"
+            f"QMenu::item:disabled {{ color: {theme.LABEL_DISABLED}; "
+            f"background-color: transparent; }}"
+            f"QMenu::separator {{ height: 1px; background-color: {theme.SEP}; "
+            f"margin: {theme.MENU_SEPARATOR_MARGIN_V}px "
+            f"{theme.MENU_SEPARATOR_MARGIN_H}px; }}"
+        )
+
+    def _add_action(self, menu: QMenu, key: str) -> QAction:
+        action = QAction(strings.STRINGS[key], menu)
+        menu.addAction(action)
+        self.actions[key] = action
+        return action
+
+    def _create_button(
+        self, parent: QWidget, key: str, text_key: str, icon_name: str, menu: QMenu
+    ) -> QToolButton:
+        button = QToolButton(parent)
+        button.setObjectName("toolbarButton")
+        button.setText(strings.STRINGS[text_key])
+        button.setIcon(icons.big_button_icon(icon_name))
+        button.setIconSize(QSize(theme.BIGBUTTON_ICON_SIZE, theme.BIGBUTTON_ICON_SIZE))
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        button.setMenu(menu)
+        button.setFixedHeight(theme.BIGBUTTON_HEIGHT)
+        button.setFont(_font(theme.FONT_HEADLINE_SIZE, theme.FONT_HEADLINE_WEIGHT))
+        button.setStyleSheet(
+            f"QToolButton#toolbarButton {{ border: none; "
+            f"border-radius: {theme.TOOLBAR_BUTTON_RADIUS}px; "
+            f"padding: {theme.TOOLBAR_BUTTON_PADDING_V}px "
+            f"{theme.TOOLBAR_BUTTON_PADDING_H}px; color: {theme.LABEL}; "
+            f"background-color: transparent; }}"
+            f"QToolButton#toolbarButton:hover {{ "
+            f"background-color: {theme.TOOLBAR_BUTTON_HOVER}; }}"
+            f"QToolButton#toolbarButton:pressed, QToolButton#toolbarButton:open {{ "
+            f"background-color: {theme.ACCENT_TINT}; }}"
+        )
+        self.buttons[key] = button
+        self.tool_buttons.append(button)
+        self.menus[key] = menu
+        return button
+
+    def _build_toolbar(self, parent: QWidget) -> QWidget:
+        toolbar = QWidget(parent)
+        toolbar.setObjectName("toolbar")
+        toolbar.setFixedHeight(theme.TOOLBAR_HEIGHT)
+        toolbar.setStyleSheet(
+            f"#toolbar {{ background-color: {theme.SURFACE_TRANSLUCENT}; "
+            f"border-bottom: 1px solid {theme.SEP}; }}"
+        )
+        layout = QHBoxLayout(toolbar)
+        layout.setContentsMargins(theme.TOOLBAR_PADDING_H, 0, theme.TOOLBAR_PADDING_H, 0)
+        layout.setSpacing(theme.BIGBUTTON_SPACING)
+        layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        specs = (
+            ("import", "toolbar.import", "import", self._build_import_menu),
+            ("convert", "toolbar.convert", "convert", self._build_convert_menu),
+            ("ocr_pdf", "toolbar.ocr_pdf", "ocr_pdf", self._build_ocr_menu),
+            ("process", "toolbar.process", "process", self._build_process_menu),
+            ("restore", "toolbar.restore", "restore", self._build_restore_menu),
+        )
+        for key, text_key, icon_name, builder in specs:
+            menu = builder(toolbar)
+            button = self._create_button(toolbar, key, text_key, icon_name, menu)
+            setattr(self, f"{key}_button", button)
+            layout.addWidget(button)
+        layout.addStretch(1)
+        return toolbar
+
+    def _build_import_menu(self, parent: QWidget) -> QMenu:
+        menu = QMenu(strings.STRINGS["toolbar.import"], parent)
+        self._style_menu(menu)
+        self._add_action(menu, "menu.import.file")
+        self._add_action(menu, "menu.import.dir")
+        self.import_menu = menu
+        return menu
+
+    def _build_convert_menu(self, parent: QWidget) -> QMenu:
+        menu = QMenu(strings.STRINGS["toolbar.convert"], parent)
+        self._style_menu(menu)
+        for key in _CONVERT_FORMAT_KEYS:
+            self._add_action(menu, key)
+        pdf_menu = QMenu(strings.STRINGS["menu.convert.pdf"], menu)
+        self._style_menu(pdf_menu)
+        self._add_action(pdf_menu, "menu.convert.pdf_single")
+        self._add_action(pdf_menu, "menu.convert.pdf_merge")
+        pdf_action = menu.addMenu(pdf_menu)
+        pdf_action.setText(strings.STRINGS["menu.convert.pdf"])
+        self.actions["menu.convert.pdf"] = pdf_action
+        self.pdf_menu = pdf_menu
+        self.pdf_action = pdf_action
+        self.convert_menu = menu
+        return menu
+
+    def _build_ocr_menu(self, parent: QWidget) -> QMenu:
+        menu = QMenu(strings.STRINGS["toolbar.ocr_pdf"], parent)
+        self._style_menu(menu)
+        self._add_action(menu, "menu.ocr.merge")
+        self._add_action(menu, "menu.ocr.single")
+        menu.addSeparator()
+        self.ocr_lang_group = QActionGroup(self)
+        self.ocr_lang_group.setExclusive(True)
+        lang_ch = self._add_action(menu, "menu.ocr.lang.ch")
+        lang_en = self._add_action(menu, "menu.ocr.lang.en")
+        for action, lang in ((lang_ch, "ch"), (lang_en, "en")):
+            action.setCheckable(True)
+            self.ocr_lang_group.addAction(action)
+        lang_ch.setChecked(True)
+        lang_ch.triggered.connect(lambda *_: self._set_ocr_lang("ch"))
+        lang_en.triggered.connect(lambda *_: self._set_ocr_lang("en"))
+        model_dir = self._add_action(menu, "menu.ocr.model_dir")
+        model_reset = self._add_action(menu, "menu.ocr.model_reset")
+        model_dir.triggered.connect(self._on_model_dir_triggered)
+        model_reset.triggered.connect(self._on_model_reset_triggered)
+        self.ocr_menu = menu
+        return menu
+
+    def _build_process_menu(self, parent: QWidget) -> QMenu:
+        menu = QMenu(strings.STRINGS["toolbar.process"], parent)
+        self._style_menu(menu)
+        self._add_action(menu, "menu.process.settings")
+        self.process_menu = menu
+        return menu
+
+    def _build_restore_menu(self, parent: QWidget) -> QMenu:
+        menu = QMenu(strings.STRINGS["toolbar.restore"], parent)
+        self._style_menu(menu)
+        self._add_action(menu, "menu.restore.selected")
+        self._add_action(menu, "menu.restore.all")
+        self.restore_menu = menu
+        return menu
+
+    # --- session config handlers (thin skeleton; OCR runtime lands T-GUI-09) --
+
+    def _set_ocr_lang(self, lang: str) -> None:
+        if lang not in _OCR_LANGS:
+            raise ValueError(f"unsupported OCR language: {lang!r}")
+        self.ocr_lang = lang
+        action = self.actions[f"menu.ocr.lang.{lang}"]
+        if not action.isChecked():
+            action.setChecked(True)
+        self.status_bar.set_ocr_lang(lang)
+
+    def _on_model_dir_triggered(self, *_args: object) -> None:
+        selected = self.dialog_provider.pick_model_directory(self)
+        if selected is None:
+            return
+        self.ocr_model_dir = Path(selected)
+        self.status_bar.set_model_source("custom")
+        self._update_action_states()
+
+    def _on_model_reset_triggered(self, *_args: object) -> None:
+        self.ocr_model_dir = None
+        self.status_bar.set_model_source("cache")
+        self._update_action_states()
+
+    # --- menu enable-state rules (FR-19 / §11.3) ---------------------------
+
+    def _on_model_changed(self, *_args: object) -> None:
+        self._update_action_states()
+
+    def is_list_empty(self) -> bool:
+        """Return ``True`` while the session list has no rows."""
+        return self.image_model.rowCount() == 0
+
+    def _apply_list_state(self, has_items: bool) -> None:
+        enabled = bool(has_items)
+        for key in _EXECUTION_ACTION_KEYS:
+            self.actions[key].setEnabled(enabled)
+        for key in _ALWAYS_ENABLED_ACTION_KEYS:
+            self.actions[key].setEnabled(True)
+        self.actions["menu.ocr.model_reset"].setEnabled(self.ocr_model_dir is not None)
+        for button in self.tool_buttons:
+            button.setEnabled(True)
+
+    def _update_action_states(self) -> None:
+        self._apply_list_state(not self.is_list_empty())

@@ -7,6 +7,12 @@ Factories are bound to ``tmp_path`` so every test gets isolated files.
 from __future__ import annotations
 
 import os
+
+# T-GUI-01: headless Qt for any test that imports PySide6/pytest-qt.  This
+# must run before pytest-qt (configured via its entry point) imports PySide6,
+# and setdefault keeps an explicitly chosen platform (e.g. CI) untouched.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import random
 import sys
 from collections.abc import Callable
@@ -722,3 +728,38 @@ def make_solid_image(tmp_path: Path) -> Callable[..., Path]:
         return path
 
     return _make
+
+
+# --- T-GUI-01: pytest-qt compatibility for the legacy in-process zero-Qt check ---
+
+_QT_MODULE_PREFIXES = ("PySide6", "PySide2", "PyQt5", "PyQt6")
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    """Hide pytest-qt's imported bindings during the legacy sys.modules test.
+
+    ``pytest-qt`` imports the Qt bindings into the pytest process during
+    plugin configuration.  ``tests/test_guiops.py::
+    test_core_and_test_files_do_not_import_qt`` predates the GUI stack and
+    asserts in-process that no Qt module is resident in ``sys.modules``,
+    which is no longer true once the plugin is enabled.  The production
+    guarantee (CLI/core never import or load PySide6) is guarded for real by
+    the subprocess/AST checks in ``tests/test_gui_isolation.py``; here the
+    plugin's already-imported modules are hidden for just that test and
+    restored afterwards so pytest-qt keeps working.
+    """
+    if item.name != "test_core_and_test_files_do_not_import_qt":
+        yield
+        return
+    hidden = {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name.split(".")[0] in _QT_MODULE_PREFIXES
+    }
+    for name in hidden:
+        del sys.modules[name]
+    try:
+        yield
+    finally:
+        sys.modules.update(hidden)

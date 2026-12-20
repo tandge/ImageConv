@@ -104,9 +104,15 @@ def run_command(command: list[str]) -> tuple[bool, str]:
     Output is decoded as UTF-8 with replacement characters, so non-ASCII
     bytes from any tool never crash the gate itself.
     """
+    env = os.environ.copy()
+    if command[1:3] == ["-m", "pytest"]:
+        # T-GUI-01: headless Qt for the pytest stage only; the environment is
+        # passed to the child process without mutating os.environ.
+        env["QT_QPA_PLATFORM"] = "offscreen"
     completed = subprocess.run(
         command,
         cwd=REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
