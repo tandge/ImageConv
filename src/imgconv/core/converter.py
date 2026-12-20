@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -85,6 +85,7 @@ __all__ = [
     "convert_one",
     "decode_image",
     "iter_pdf_pages",
+    "prepare_page",
 ]
 
 #: Target formats that cannot carry an alpha channel; transparency is
@@ -285,6 +286,31 @@ def iter_pdf_pages(src: Path, opts: ConvertOptions) -> Iterator[Image.Image]:
     """
     for page, _steps in _iter_prepared_pages(src, opts):
         yield page
+
+
+def prepare_page(src: Path, opts: ConvertOptions) -> tuple[Image.Image, list[ScanStep]]:
+    """Return the final raster and step records for *src*'s first frame (T-GUI-00).
+
+    Section 4 GUI contract (v1.12): the complete preprocessing chain for a
+    single source's first frame -- ``decode_image`` -> EXIF orientation ->
+    colour normalisation -> ``apply_scan_pipeline`` (the FR-15 switches of
+    *opts*) -> alpha compositing onto ``opts.bg`` -> ``resolve_src_dpi`` /
+    ``resample_to_dpi`` when ``opts.dpi`` is set (``opts.src_dpi`` passed
+    through).  Reuses :func:`_iter_prepared_pages` (no second preprocessing
+    chain), so the returned pixels and step records are identical to the
+    CLI's single-page PDF/merged page for the same source and options.
+
+    ``opts.frames`` is ignored: only the first frame of an animated source
+    is returned even when it is ``"all"``.  No GIF quantisation, no file
+    writes and no OCR are performed; the caller may close the returned image
+    when done (NFR-02).
+    """
+    page_opts = opts if opts.frames == "first" else replace(opts, frames="first")
+    pages = _iter_prepared_pages(Path(src), page_opts)
+    try:
+        return next(pages)
+    finally:
+        pages.close()
 
 
 def _to_single_gif_frame(img: Image.Image) -> Image.Image:

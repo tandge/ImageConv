@@ -34,7 +34,7 @@ from PIL import Image
 from imgconv.core.errors import EncodeError, FileSystemError, ParamError
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha, normalize_color_mode
 
-__all__ = ["merge_pdf", "save_pdf"]
+__all__ = ["merge_pdf", "merge_pdf_pages", "save_pdf"]
 
 #: Default page resolution: 72 dpi makes one PDF point equal one pixel, so
 #: the page is the image's pixel size (ADR-17).  This mirrors the ``PDF``
@@ -136,6 +136,47 @@ def merge_pdf(images: Iterable[Image.Image], dst: Path, dpi: float = _RESOLUTION
         _prepare_page(first).save(dst, format="PDF", resolution=resolution)
         for img in iterator:
             _prepare_page(img).save(dst, format="PDF", append=True, resolution=resolution)
+    except (OSError, ValueError) as exc:
+        raise EncodeError(dst, f"failed to save PDF: {exc}") from exc
+    return dst
+
+
+def merge_pdf_pages(pages: Iterable[tuple[Image.Image, float]], dst: Path) -> Path:
+    """Merge ``(image, resolution_dpi)`` pages into one PDF at *dst* (T-GUI-00).
+
+    Section 4 GUI contract (v1.12): each pair contributes exactly one page in
+    iteration order and carries its own resolution, so a page's physical size
+    is its pixel size divided by that page's ``resolution_dpi`` (the per-page
+    equivalent of ``--dpi``).  The first page creates the document and every
+    following page is appended incrementally (``append=True``); the iterable
+    is consumed lazily one page at a time, so at most one page image is
+    resident in memory (NFR-02).  Page preparation matches :func:`save_pdf`
+    (RGB, alpha composited onto white).  Invisible text layers are appended by
+    the caller afterwards via :func:`imgconv.core.pdflayer.add_invisible_text_layer`.
+
+    Args:
+        pages: Iterable of ``(image, resolution_dpi)`` pairs in page order.
+        dst: Destination PDF path (parent directories are created).
+
+    Returns:
+        *dst* (the written path).
+
+    Raises:
+        ParamError: *pages* is empty (a zero-page PDF is not a document).
+        FileSystemError: The parent directory of *dst* cannot be created.
+        EncodeError: Pillow fails to encode or write the document.
+    """
+    dst = Path(dst)
+    iterator = iter(pages)
+    first = next(iterator, None)
+    if first is None:
+        raise ParamError(dst, "merge_pdf_pages requires at least one page")
+    _ensure_parent_dir(dst)
+    try:
+        first_img, first_resolution = first
+        _prepare_page(first_img).save(dst, format="PDF", resolution=float(first_resolution))
+        for img, resolution in iterator:
+            _prepare_page(img).save(dst, format="PDF", append=True, resolution=float(resolution))
     except (OSError, ValueError) as exc:
         raise EncodeError(dst, f"failed to save PDF: {exc}") from exc
     return dst
