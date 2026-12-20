@@ -15,9 +15,10 @@ tasks; the T-GUI-13 about button/dialog is intentionally absent here.
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QThreadPool
 from PySide6.QtGui import QAction, QActionGroup, QFont
 from PySide6.QtWidgets import (
     QFrame,
@@ -31,10 +32,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from imgconv.core.guiops import ImportCandidate
 from imgconv.gui import icons, strings, theme
 from imgconv.gui.dialogs import DialogProvider, NoticeBar, QtDialogProvider
 from imgconv.gui.grid_view import GridView
-from imgconv.gui.models import ImageListModel
+from imgconv.gui.models import ImageItem, ImageListModel, ItemStatus
+from imgconv.gui.workers import (
+    BATCH_POOL_MAX_THREADS,
+    ImportResult,
+    ImportTask,
+    TaskSignals,
+)
 
 __all__ = ["MainWindow", "StatusBar"]
 
@@ -71,6 +79,7 @@ _ALWAYS_ENABLED_ACTION_KEYS = (
     "menu.ocr.lang.en",
     "menu.ocr.model_dir",
 )
+_IMPORT_DETAIL_LIMIT = 10
 
 
 def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
@@ -223,6 +232,13 @@ class MainWindow(QMainWindow):
         self.menus: dict[str, QMenu] = {}
         self.buttons: dict[str, QToolButton] = {}
         self.tool_buttons: list[QToolButton] = []
+        self.batch_pool = QThreadPool(self)
+        self.batch_pool.setMaxThreadCount(BATCH_POOL_MAX_THREADS)
+        self.import_signals = TaskSignals(self)
+        self.import_signals.progress.connect(self._on_import_progress)
+        self.import_signals.finished.connect(self._on_import_finished)
+        self.import_signals.failed.connect(self._on_import_failed)
+        self._active_import_tasks: list[ImportTask] = []
 
         central = QWidget(self)
         central.setObjectName("centralWidget")
@@ -247,7 +263,7 @@ class MainWindow(QMainWindow):
         self.image_model.rowsInserted.connect(self._on_model_changed)
         self.image_model.rowsRemoved.connect(self._on_model_changed)
         self.image_model.modelReset.connect(self._on_model_changed)
-        self._update_action_states()
+        self._on_model_changed()
 
     # --- toolbar and menus -------------------------------------------------
 
@@ -339,8 +355,8 @@ class MainWindow(QMainWindow):
     def _build_import_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(strings.STRINGS["toolbar.import"], parent)
         self._style_menu(menu)
-        self._add_action(menu, "menu.import.file")
-        self._add_action(menu, "menu.import.dir")
+        self._add_action(menu, "menu.import.file").triggered.connect(self._on_import_file_triggered)
+        self._add_action(menu, "menu.import.dir").triggered.connect(self._on_import_dir_triggered)
         self.import_menu = menu
         return menu
 
@@ -423,9 +439,121 @@ class MainWindow(QMainWindow):
         self.status_bar.set_model_source("cache")
         self._update_action_states()
 
+    # --- import flow (FR-20, AC-36) ----------------------------------------
+
+    def _on_import_file_triggered(self, *_args: object) -> None:
+        paths = self.dialog_provider.pick_files(self)
+        if not paths:
+            return
+        self._start_import([Path(path) for path in paths])
+
+    def _on_import_dir_triggered(self, *_args: object) -> None:
+        selected = self.dialog_provider.pick_directory(self)
+        if selected is None:
+            return
+        self._start_import([Path(selected)])
+
+    def _start_import(self, paths: list[Path]) -> None:
+        task = ImportTask(paths, recursive=True, signals=self.import_signals)
+        self._active_import_tasks.append(task)
+        self.batch_pool.start(task)
+
+    def _release_import_task(self) -> None:
+        if self._active_import_tasks:
+            self._active_import_tasks.pop(0)
+
+    def _on_import_progress(self, done: int, total: int, _phase: str) -> None:
+        self.status_bar.set_progress("import", done, total)
+
+    def _on_import_finished(self, result: object) -> None:
+        self._release_import_task()
+        self.status_bar.clear_progress()
+        if not isinstance(result, ImportResult):
+            return
+        self._apply_import_result(result)
+
+    def _on_import_failed(self, message: str) -> None:
+        self._release_import_task()
+        self.status_bar.clear_progress()
+        self.notice_bar.show_notice(strings.STRINGS["import.none"] + "\n" + message, "error")
+
+    def _apply_import_result(self, result: ImportResult) -> None:
+        if result.empty_directory:
+            self.notice_bar.show_notice(strings.STRINGS["import.empty_dir"], "warning")
+            return
+        existing_keys = self.image_model.source_keys()
+        seen_keys = set(existing_keys)
+        new_items: list[ImageItem] = []
+        added = duplicate = unsupported = failed = 0
+        failed_details: list[str] = []
+        duplicate_details: list[str] = []
+        for candidate, source_key in zip(result.candidates, result.source_keys):
+            if candidate.status == "ok":
+                assert source_key is not None  # computed off the UI thread
+                if source_key in seen_keys:
+                    duplicate += 1
+                    duplicate_details.append(
+                        strings.get("import.duplicate_line", name=Path(candidate.src).name)
+                    )
+                    continue
+                seen_keys.add(source_key)
+                new_items.append(
+                    ImageItem(
+                        uid=uuid.uuid4().hex,
+                        source_path=Path(candidate.src),
+                        source_key=source_key,
+                        display_name=Path(candidate.src).name,
+                        params=None,
+                        status=ItemStatus.ORIGINAL,
+                        degraded_steps=[],
+                        error=None,
+                        state_rev=0,
+                    )
+                )
+                added += 1
+            elif candidate.status == "skipped":
+                unsupported += 1
+            else:
+                failed += 1
+                failed_details.append(self._failed_detail(candidate))
+        if new_items:
+            self.image_model.append_items(new_items)
+        summary = strings.get(
+            "import.done",
+            added=added,
+            duplicate=duplicate,
+            unsupported=unsupported,
+            failed=failed,
+        )
+        failure_lines = failed_details[:_IMPORT_DETAIL_LIMIT]
+        if failed > _IMPORT_DETAIL_LIMIT:
+            failure_lines.append(
+                strings.get("notice.more_failures", n=failed - _IMPORT_DETAIL_LIMIT)
+            )
+        if added > 0:
+            lines = [summary, *failure_lines]
+            lines.extend(duplicate_details[:_IMPORT_DETAIL_LIMIT])
+            self.notice_bar.show_notice("\n".join(lines), "success")
+        elif result.candidates:
+            lines = [strings.STRINGS["import.none"], summary, *failure_lines]
+            self.notice_bar.show_notice("\n".join(lines), "warning")
+        else:
+            self.notice_bar.show_notice(strings.STRINGS["import.none"], "warning")
+
+    @staticmethod
+    def _failed_detail(candidate: ImportCandidate) -> str:
+        return strings.get(
+            "import.failed_line",
+            name=Path(candidate.src).name,
+            reason=candidate.reason,
+        )
+
     # --- menu enable-state rules (FR-19 / §11.3) ---------------------------
 
     def _on_model_changed(self, *_args: object) -> None:
+        count = self.image_model.rowCount()
+        self.grid.set_items_count(count)
+        self.status_bar.set_total(count)
         self._update_action_states()
 
     def is_list_empty(self) -> bool:

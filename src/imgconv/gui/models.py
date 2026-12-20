@@ -1,12 +1,13 @@
 """Session state models for the GUI (ARCHITECTURE.md §10.4; T-GUI-01 skeleton).
 
 T-GUI-01 ships the data shapes and an empty ``ImageListModel`` so the shell
-and menu-state logic can query ``rowCount()``.  Importing, processing,
-restoring and export behaviours arrive in later T-GUI tasks.
+and menu-state logic can query ``rowCount()``.  T-GUI-02 adds the import
+append API used by the background import task's main-thread result apply.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -81,3 +82,23 @@ class ImageListModel(QAbstractListModel):
     def items(self) -> tuple[ImageItem, ...]:
         """Return a read-only snapshot of the current rows."""
         return tuple(self._items)
+
+    def source_keys(self) -> set[str]:
+        """Return the canonical source keys of every row currently listed."""
+        return {item.source_key for item in self._items}
+
+    def append_items(self, items: Sequence[ImageItem]) -> None:
+        """Append *items* to the end in order, emitting ``rowsInserted``.
+
+        Existing rows keep their order and state; an empty sequence is a
+        no-op without any model signal.
+        """
+        if not items:
+            return
+        start = len(self._items)
+        end = start + len(items) - 1
+        self.beginInsertRows(QModelIndex(), start, end)
+        try:
+            self._items.extend(items)
+        finally:
+            self.endInsertRows()
