@@ -37,6 +37,7 @@ from imgconv.gui import icons, strings, theme
 from imgconv.gui.dialogs import DialogProvider, NoticeBar, QtDialogProvider
 from imgconv.gui.grid_view import GridView
 from imgconv.gui.models import ImageItem, ImageListModel, ItemStatus
+from imgconv.gui.thumbnails import ThumbnailManager
 from imgconv.gui.workers import (
     BATCH_POOL_MAX_THREADS,
     ImportResult,
@@ -216,6 +217,7 @@ class MainWindow(QMainWindow):
         *,
         dialog_provider: DialogProvider | None = None,
         notice_auto_hide_ms: int | None = None,
+        thumbnails: ThumbnailManager | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.STRINGS["window.title"])
@@ -239,6 +241,9 @@ class MainWindow(QMainWindow):
         self.import_signals.finished.connect(self._on_import_finished)
         self.import_signals.failed.connect(self._on_import_failed)
         self._active_import_tasks: list[ImportTask] = []
+        self.thumbnails = thumbnails if thumbnails is not None else ThumbnailManager(self)
+        self.thumbnail_manager = self.thumbnails
+        self.thumb_pool = self.thumbnails.thumb_pool
 
         central = QWidget(self)
         central.setObjectName("centralWidget")
@@ -249,7 +254,12 @@ class MainWindow(QMainWindow):
         self.toolbar = self._build_toolbar(central)
         layout.addWidget(self.toolbar)
 
-        self.grid = GridView(central)
+        self.grid = GridView(
+            central,
+            model=self.image_model,
+            thumbnails=self.thumbnails,
+        )
+        self.grid.selection_changed.connect(self._on_selection_changed)
         layout.addWidget(self.grid, 1)
 
         self.notice_bar = NoticeBar(central, auto_hide_ms=notice_auto_hide_ms)
@@ -554,7 +564,27 @@ class MainWindow(QMainWindow):
         count = self.image_model.rowCount()
         self.grid.set_items_count(count)
         self.status_bar.set_total(count)
+        self.status_bar.set_selected(self.grid.selected_count())
         self._update_action_states()
+
+    def _on_selection_changed(self) -> None:
+        self.status_bar.set_selected(self.grid.selected_count())
+
+    def target_uids(self) -> list[str]:
+        """Selected uids in model order; all uids when nothing is selected."""
+        return self.grid.target_uids()
+
+    def selected_uids(self) -> list[str]:
+        return self.grid.selected_uids()
+
+    def set_running_uids(self, uids: list[str] | set[str] | tuple[str, ...]) -> None:
+        self.grid.set_running_uids(uids)
+
+    def set_item_running(self, uid: str, running: bool = True) -> None:
+        self.grid.set_running(uid, running)
+
+    def clear_running(self) -> None:
+        self.grid.clear_running()
 
     def is_list_empty(self) -> bool:
         """Return ``True`` while the session list has no rows."""
