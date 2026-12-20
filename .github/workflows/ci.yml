@@ -8,6 +8,9 @@
 # T-020:svglib 的传递依赖 pycairo 在 Linux 上无预编译轮子(仅
 # Windows/macOS 发布 wheel),需要 pkg-config + libcairo2-dev 才能从
 # sdist 编译;系统库安装是环境准备,不违反 ADR-07(非门禁命令)。
+# T-GUI-01: pytest 启用 pytest-qt 并导入 PySide6 后,无头 offscreen 平台在
+# ubuntu-latest 上还需要最小 Qt 运行时库(libegl1/libgl1/libxkbcommon0/
+# libfontconfig1/libdbus-1-3);同样只装到 Linux 依赖步骤,门禁命令不变。
 
 name: CI
 
@@ -32,9 +35,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install Linux system deps (cairo headers for pycairo sdist)
+      - name: Install Linux system deps (cairo headers + Qt offscreen runtime)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libcairo2-dev pkg-config
+          libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
       - name: Install package with dev dependencies
         run: pip install -e ".[dev]"
       - name: ci_local gates (ruff + black + pytest/coverage)
@@ -49,9 +55,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install Linux system deps (cairo headers for pycairo sdist)
+      - name: Install Linux system deps (cairo headers + Qt offscreen runtime)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libcairo2-dev pkg-config
+          libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
       - name: Install package with dev dependencies
         run: pip install -e ".[dev]"
       - name: ci_local full gates (incl. wheel build smoke)

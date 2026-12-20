@@ -31,13 +31,14 @@ dev = [
 
 [project.scripts]
 imgconv = "imgconv.cli.main:main"
+imgconv-gui = "imgconv.gui.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra -p no:pytest-qt"
+addopts = "-ra"
 
 [tool.ruff]
 line-length = 100
