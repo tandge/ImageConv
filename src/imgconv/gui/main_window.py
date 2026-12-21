@@ -53,6 +53,9 @@ from imgconv.gui.models import (
 from imgconv.gui.thumbnails import ThumbnailManager, dpr_bucket
 from imgconv.gui.workers import (
     BATCH_POOL_MAX_THREADS,
+    ExportBatchResult,
+    ExportTarget,
+    ExportTask,
     ImportResult,
     ImportTask,
     ProcessBatchResult,
@@ -99,6 +102,7 @@ _ALWAYS_ENABLED_ACTION_KEYS = (
 )
 _IMPORT_DETAIL_LIMIT = 10
 _PROCESS_DETAIL_LIMIT = 10
+_EXPORT_DETAIL_LIMIT = 10
 
 
 def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
@@ -268,6 +272,11 @@ class MainWindow(QMainWindow):
         self._process_running = False
         self._process_results: list[ProcessResult] = []
         self._process_discarded = False
+        self.export_signals = TaskSignals(self)
+        self.export_signals.progress.connect(self._on_export_progress)
+        self.export_signals.finished.connect(self._on_export_finished)
+        self.export_signals.failed.connect(self._on_export_failed)
+        self._active_export_tasks: list[ExportTask] = []
         self.thumbnails = thumbnails if thumbnails is not None else ThumbnailManager(self)
         self.thumbnail_manager = self.thumbnails
         self.thumb_pool = self.thumbnails.thumb_pool
@@ -408,11 +417,17 @@ class MainWindow(QMainWindow):
         menu = QMenu(strings.STRINGS["toolbar.convert"], parent)
         self._style_menu(menu)
         for key in _CONVERT_FORMAT_KEYS:
-            self._add_action(menu, key)
+            action = self._add_action(menu, key)
+            fmt = key.rsplit(".", 1)[-1]
+            action.triggered.connect(
+                lambda *_args, _fmt=fmt: self._on_export_format_triggered(_fmt)
+            )
         pdf_menu = QMenu(strings.STRINGS["menu.convert.pdf"], menu)
         self._style_menu(pdf_menu)
-        self._add_action(pdf_menu, "menu.convert.pdf_single")
-        self._add_action(pdf_menu, "menu.convert.pdf_merge")
+        pdf_single = self._add_action(pdf_menu, "menu.convert.pdf_single")
+        pdf_single.triggered.connect(lambda *_args: self._on_export_format_triggered("pdf"))
+        pdf_merge = self._add_action(pdf_menu, "menu.convert.pdf_merge")
+        pdf_merge.triggered.connect(self._on_export_merge_triggered)
         pdf_action = menu.addMenu(pdf_menu)
         pdf_action.setText(strings.STRINGS["menu.convert.pdf"])
         self.actions["menu.convert.pdf"] = pdf_action
@@ -787,6 +802,136 @@ class MainWindow(QMainWindow):
         self.notice_bar.show_notice(text, "success")
         return restored
 
+    # --- export flow (FR-21, AC-37; ARCHITECTURE §10.9) -------------------
+
+    def _on_export_format_triggered(self, fmt: str, *_args: object) -> None:
+        self._run_export(fmt, merged=False)
+
+    def _on_export_merge_triggered(self, *_args: object) -> None:
+        self._run_export("pdf", merged=True)
+
+    def _export_target_snapshot(self) -> list[ExportTarget]:
+        """Snapshot targets in model order (selected subset or all rows)."""
+        targets: list[ExportTarget] = []
+        for uid in self.target_uids():
+            item = self.image_model.item_for_uid(uid)
+            if item is None:
+                continue
+            params = item.params
+            targets.append(
+                ExportTarget(
+                    uid=item.uid,
+                    state_rev=item.state_rev,
+                    source_path=item.source_path,
+                    display_name=item.display_name,
+                    params=params.copy() if isinstance(params, ProcessParams) else params,
+                )
+            )
+        return targets
+
+    def _run_export(self, fmt: str, *, merged: bool) -> None:
+        if self.is_list_empty():
+            return
+        targets = self._export_target_snapshot()
+        if not targets:
+            return
+        selected = self.dialog_provider.pick_output_directory(self)
+        if selected is None:
+            return
+        self._start_export(targets, fmt, Path(selected), merged=merged)
+
+    def _start_export(
+        self,
+        targets: list[ExportTarget],
+        fmt: str,
+        output_dir: Path,
+        *,
+        merged: bool = False,
+    ) -> None:
+        if not targets:
+            return
+        self.status_bar.set_progress("export", 0, len(targets))
+        task = ExportTask(
+            targets,
+            fmt,
+            output_dir,
+            mode="merged" if merged else "files",
+            signals=self.export_signals,
+        )
+        self._active_export_tasks.append(task)
+        self.batch_pool.start(task)
+
+    def _on_export_progress(self, done: int, total: int, _phase: str) -> None:
+        self.status_bar.set_progress("export", done, total)
+
+    def _export_failure_lines(self, result: ExportBatchResult) -> list[str]:
+        failed_entries = [entry for entry in result.results if entry.status != "success"]
+        lines = [
+            strings.get(
+                "export.failed_line",
+                name=entry.display_name or "unknown",
+                reason=entry.reason,
+            )
+            for entry in failed_entries[:_EXPORT_DETAIL_LIMIT]
+        ]
+        shown = min(len(failed_entries), _EXPORT_DETAIL_LIMIT)
+        omitted = max(0, result.failed - shown)
+        if omitted > 0:
+            lines.append(strings.get("notice.more_failures", n=omitted))
+        return lines
+
+    def _on_export_finished(self, result: object) -> None:
+        if self._active_export_tasks:
+            self._active_export_tasks.pop(0)
+        self.status_bar.clear_progress()
+        if not isinstance(result, ExportBatchResult):
+            return
+        failure_lines = self._export_failure_lines(result)
+        if result.mode == "merged":
+            self._finish_merged_export(result, failure_lines)
+            return
+        summary = strings.get(
+            "export.done",
+            success=result.success,
+            failed=result.failed,
+            output_dir="" if result.output_dir is None else str(result.output_dir),
+        )
+        if result.failed == 0 and result.success > 0:
+            level = "success"
+        elif result.success > 0:
+            level = "warning"
+        else:
+            level = "error"
+        self.notice_bar.show_notice("\n".join([summary, *failure_lines]), level)
+
+    def _finish_merged_export(self, result: ExportBatchResult, failure_lines: list[str]) -> None:
+        if result.merged_dst is None:
+            reason = next(
+                (
+                    entry.reason
+                    for entry in result.results
+                    if entry.status != "success" and entry.reason
+                ),
+                "no valid pages",
+            )
+            text = strings.get("export.failed_global", reason=reason)
+            self.notice_bar.show_notice("\n".join([text, *failure_lines]), "error")
+            return
+        summary = strings.get(
+            "export.pdf_merge_done",
+            path=str(result.merged_dst),
+            pages=result.pages,
+        )
+        level = "success" if result.failed == 0 else "warning"
+        self.notice_bar.show_notice("\n".join([summary, *failure_lines]), level)
+
+    def _on_export_failed(self, message: str) -> None:
+        if self._active_export_tasks:
+            self._active_export_tasks.pop(0)
+        self.status_bar.clear_progress()
+        reason = message or "export failed"
+        self.notice_bar.show_notice(strings.get("export.failed_global", reason=reason), "error")
+
     # --- menu enable-state rules (FR-19 / §11.3) ---------------------------
 
     def _on_model_changed(self, *_args: object) -> None:
@@ -857,16 +1002,22 @@ class MainWindow(QMainWindow):
             dialog.reposition()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        tasks = list(self._active_process_tasks)
-        if tasks:
-            for task in tasks:
+        process_tasks = list(self._active_process_tasks)
+        export_tasks = list(self._active_export_tasks)
+        if process_tasks or export_tasks:
+            for task in process_tasks:
+                task.cancel()
+            for task in export_tasks:
                 task.cancel()
             self.batch_pool.clear()
             self.batch_pool.waitForDone(2000)
             self._active_process_tasks.clear()
+            self._active_export_tasks.clear()
         if self._process_running:
             self._process_running = False
             self.process_dialog.abort_run()
             self.grid.clear_running()
+            self.status_bar.clear_progress()
+        elif export_tasks:
             self.status_bar.clear_progress()
         super().closeEvent(event)
