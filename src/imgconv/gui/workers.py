@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, Signal
@@ -25,6 +25,10 @@ from imgconv.gui.models import ItemStatus, ProcessParams, opts_from_params
 __all__ = [
     "BATCH_POOL_MAX_THREADS",
     "THUMB_POOL_MAX_THREADS",
+    "ExportBatchResult",
+    "ExportItemResult",
+    "ExportResult",
+    "ExportTarget",
     "ExportTask",
     "ImportResult",
     "ImportTask",
@@ -35,6 +39,7 @@ __all__ = [
     "TaskSignals",
     "ThumbResult",
     "ThumbTask",
+    "export_options_from_params",
 ]
 
 #: Serial batch pool: deterministic order, bounded memory, OCR reuse.
@@ -51,6 +56,31 @@ def decode_image(src: Path, opts: converter.ConvertOptions):
 def prepare_page(src: Path, opts: converter.ConvertOptions):
     """Indirection for core ``prepare_page`` (test spies may patch either)."""
     return converter.prepare_page(src, opts)
+
+
+def convert_one(src: Path, dst: Path, fmt: str, opts: converter.ConvertOptions):
+    """Indirection for core ``convert_one`` (test spies may patch either)."""
+    return converter.convert_one(src, dst, fmt, opts)
+
+
+def export_merged_pdf(
+    items: Sequence[tuple[Path, converter.ConvertOptions]],
+    dst: Path,
+    *,
+    ocr: bool = False,
+):
+    """Indirection for core ``export_merged_pdf`` (test spies may patch either)."""
+    return guiops.export_merged_pdf(items, dst, ocr=ocr)
+
+
+def sanitize_filename(name: str) -> str:
+    """Indirection for core ``batch.sanitize_filename``."""
+    return batch.sanitize_filename(name)
+
+
+def resolve_conflict(dst: Path, overwrite: bool = False) -> Path:
+    """Indirection for core ``batch.resolve_conflict``."""
+    return batch.resolve_conflict(dst, overwrite=overwrite)
 
 
 class TaskSignals(QObject):
@@ -390,8 +420,309 @@ class ProcessTask(QRunnable):
         )
 
 
-class ExportTask:
-    """Placeholder for the T-GUI-05/06 export task."""
+@dataclass
+class ExportTarget:
+    """Immutable snapshot of one export target taken on the GUI thread."""
+
+    uid: str
+    state_rev: int
+    source_path: Path
+    display_name: str
+    params: ProcessParams | None = None
+
+
+@dataclass(frozen=True)
+class ExportItemResult:
+    """Outcome of exporting one target (per-file or one merged page)."""
+
+    uid: str
+    state_rev: int
+    index: int
+    display_name: str
+    status: str
+    dst: Path | None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ExportBatchResult:
+    """Batch-level export counts, per-target outcomes and merged product."""
+
+    mode: str
+    fmt: str
+    output_dir: Path | None
+    total: int
+    success: int
+    failed: int
+    results: tuple[ExportItemResult, ...]
+    merged_dst: Path | None = None
+    pages: int = 0
+    cancelled: bool = False
+
+
+#: Convenience alias for callers using the shorter result name.
+ExportResult = ExportBatchResult
+
+
+_FORMAT_EXTENSIONS = {"jpeg": "jpg", "tif": "tiff"}
+
+
+def _target_extension(fmt: str) -> str:
+    value = str(fmt).strip().lower()
+    return _FORMAT_EXTENSIONS.get(value, value)
+
+
+def export_options_from_params(params: ProcessParams | None) -> converter.ConvertOptions:
+    """Map *params* onto fixed GUI export options (ADR-34, FR-21).
+
+    Explicit format selection always re-encodes (``force=True``), existing
+    targets are never overwritten, and the advanced CLI defaults are pinned:
+    first frame, quality 85, lossless off, white background, SVG scale 1.0
+    and no OCR text layer for plain PDF.
+    """
+    opts = opts_from_params(params)
+    return replace(
+        opts,
+        force=True,
+        overwrite=False,
+        frames="first",
+        quality=85,
+        lossless=False,
+        bg=(255, 255, 255),
+        svg_scale=1.0,
+        ocr=False,
+    )
+
+
+def _coerce_export_target(target: object) -> ExportTarget:
+    if isinstance(target, ExportTarget):
+        return ExportTarget(
+            uid=str(target.uid),
+            state_rev=int(target.state_rev),
+            source_path=Path(target.source_path),
+            display_name=str(target.display_name),
+            params=_copy_params(target.params),
+        )
+    source_path = Path(getattr(target, "source_path"))
+    display_name = getattr(target, "display_name", None)
+    if display_name is None:
+        display_name = source_path.name
+    return ExportTarget(
+        uid=str(getattr(target, "uid")),
+        state_rev=int(getattr(target, "state_rev", 0)),
+        source_path=source_path,
+        display_name=str(display_name),
+        params=_copy_params(getattr(target, "params", None)),
+    )
+
+
+class ExportTask(QRunnable):
+    """Background format conversion / plain merged PDF export (FR-21, AC-37).
+
+    The task runs on ``MainWindow.batch_pool`` (serial) from a GUI-thread
+    snapshot; it never touches the model/widgets or source files and reports
+    exclusively through :class:`TaskSignals`.  Per-file work calls core
+    ``convert_one`` with the fixed GUI export options (``force=True``,
+    ``overwrite=False``, quality 85, white background, SVG scale 1.0 and
+    ``ocr=False`` for plain PDF).  Output names are flat
+    ``sanitize_filename(stem) + "." + ext`` and every target goes through
+    ``resolve_conflict(..., overwrite=False)`` immediately before encoding so
+    same-name files in one batch receive ``_1``/``_2`` suffixes.  Per-file
+    failures are isolated and keep the core reason; a merged export calls
+    core ``export_merged_pdf(..., ocr=False)`` in snapshot order.  Zero-argument
+    construction stays valid for the T-GUI-01 skeleton compatibility test.
+    """
+
+    def __init__(
+        self,
+        targets: Sequence[object] = (),
+        fmt: str = "png",
+        output_dir: Path | str | None = None,
+        *,
+        mode: str = "files",
+        signals: TaskSignals | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        if mode not in ("files", "merged"):
+            raise ValueError(f"unsupported export mode: {mode!r}")
+        self.targets = tuple(_coerce_export_target(target) for target in targets)
+        self.fmt = str(fmt or "").strip().lower()
+        self.output_dir = None if output_dir is None else Path(output_dir)
+        self.mode = mode
+        self.signals = signals if signals is not None else TaskSignals()
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+
+    def cancel(self) -> None:
+        """Request cancellation at the next file boundary (window close)."""
+        self.cancel_event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def run(self) -> None:
+        """Execute the export off the GUI thread; never raise to Qt."""
+        try:
+            self._run()
+        except Exception as exc:
+            self.signals.failed.emit(str(exc) or exc.__class__.__name__)
+
+    def _run(self) -> None:
+        targets = self.targets
+        total = len(targets)
+        if total == 0:
+            self.signals.finished.emit(
+                ExportBatchResult(
+                    mode=self.mode,
+                    fmt=self.fmt,
+                    output_dir=self.output_dir,
+                    total=0,
+                    success=0,
+                    failed=0,
+                    results=(),
+                )
+            )
+            return
+        if self.output_dir is None:
+            raise ValueError("output_dir is required for an export task")
+        if not self.fmt:
+            raise ValueError("fmt is required for an export task")
+        self.signals.progress.emit(0, total, "export")
+        if self.mode == "merged":
+            self._run_merged(targets, total)
+        else:
+            self._run_files(targets, total)
+
+    def _run_files(self, targets: Sequence[ExportTarget], total: int) -> None:
+        output_dir = self._output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ext = _target_extension(self.fmt)
+        results: list[ExportItemResult] = []
+        success = failed = 0
+        cancelled = False
+        for index, target in enumerate(targets, start=1):
+            if self.cancelled:
+                cancelled = True
+                break
+            dst: Path | None = None
+            try:
+                opts = export_options_from_params(target.params)
+                base_name = sanitize_filename(target.source_path.stem)
+                dst = resolve_conflict(output_dir / f"{base_name}.{ext}", overwrite=False)
+                record = convert_one(target.source_path, dst, self.fmt, opts)
+                actual_dst: Path | None = Path(getattr(record, "dst", dst))
+                status = str(getattr(record, "status", "failed"))
+                if status == "success":
+                    success += 1
+                    reason = ""
+                else:
+                    failed += 1
+                    reason = str(getattr(record, "reason", "") or "conversion failed")
+            except Exception as exc:  # isolate this file and keep going
+                failed += 1
+                status = "failed"
+                actual_dst = dst
+                reason = str(exc) or exc.__class__.__name__
+            item_result = ExportItemResult(
+                uid=target.uid,
+                state_rev=target.state_rev,
+                index=index,
+                display_name=target.display_name,
+                status=status,
+                dst=actual_dst,
+                reason=reason,
+            )
+            results.append(item_result)
+            self.signals.item_done.emit(target.uid, target.state_rev, item_result)
+            self.signals.progress.emit(index, total, "export")
+        self.signals.finished.emit(
+            ExportBatchResult(
+                mode="files",
+                fmt=self.fmt,
+                output_dir=output_dir,
+                total=total,
+                success=success,
+                failed=failed,
+                results=tuple(results),
+                cancelled=cancelled,
+            )
+        )
+
+    def _run_merged(self, targets: Sequence[ExportTarget], total: int) -> None:
+        output_dir = self._output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if self.cancelled:
+            self.signals.finished.emit(
+                ExportBatchResult(
+                    mode="merged",
+                    fmt=self.fmt,
+                    output_dir=output_dir,
+                    total=total,
+                    success=0,
+                    failed=0,
+                    results=(),
+                    cancelled=True,
+                )
+            )
+            return
+        items = [
+            (target.source_path, export_options_from_params(target.params)) for target in targets
+        ]
+        merged = export_merged_pdf(items, output_dir / "合并文档.pdf", ocr=False)
+        records = list(getattr(merged, "records", ()) or ())
+        results: list[ExportItemResult] = []
+        success = failed = 0
+        merged_dst = getattr(merged, "dst", None)
+        for offset, target in enumerate(targets):
+            record = records[offset] if offset < len(records) else None
+            if record is not None and str(getattr(record, "status", "")) == "success":
+                status = "success"
+                reason = ""
+                success += 1
+                if merged_dst is not None:
+                    dst: Path | None = Path(merged_dst)
+                else:
+                    dst = Path(getattr(record, "dst", output_dir / "合并文档.pdf"))
+            else:
+                status = "failed"
+                if record is None:
+                    reason = "missing merge result"
+                else:
+                    reason = str(getattr(record, "reason", "") or "merge failed")
+                failed += 1
+                record_dst = None if record is None else getattr(record, "dst", None)
+                dst = Path(record_dst) if record_dst is not None else None
+            item_result = ExportItemResult(
+                uid=target.uid,
+                state_rev=target.state_rev,
+                index=offset + 1,
+                display_name=target.display_name,
+                status=status,
+                dst=dst,
+                reason=reason,
+            )
+            results.append(item_result)
+            self.signals.item_done.emit(target.uid, target.state_rev, item_result)
+            self.signals.progress.emit(offset + 1, total, "export")
+        self.signals.finished.emit(
+            ExportBatchResult(
+                mode="merged",
+                fmt=self.fmt,
+                output_dir=output_dir,
+                total=total,
+                success=success,
+                failed=failed,
+                results=tuple(results),
+                merged_dst=None if merged_dst is None else Path(merged_dst),
+                pages=int(getattr(merged, "pages", 0) or 0),
+            )
+        )
+
+    def _output_dir(self) -> Path:
+        assert self.output_dir is not None
+        return self.output_dir
 
 
 @dataclass(frozen=True)
