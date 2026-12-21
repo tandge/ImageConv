@@ -1,39 +1,638 @@
-"""Grid canvas skeleton with empty state (ARCHITECTURE.md §11.5; T-GUI-01).
+"""Grid view, thumbnail delegate and multi-selection (ARCHITECTURE §10.7/§11.5).
 
-``GridView`` provides the canvas background, padding/gap constants and the
-centred empty-state illustration/text used when the session list is empty.
-The interactive ``QListView`` + delegate/zoom implementation lands in
-T-GUI-03; ``set_items_count`` keeps the empty state in sync meanwhile.
+``GridView`` keeps the T-GUI-01 canvas/empty-state surface and embeds a
+``QListView`` in ``IconMode`` with the T-GUI-01 ``ImageListModel`` and a
+custom :class:`ThumbnailDelegate` (ADR-26, no ``setItemWidget`` and no
+``QGraphicsView``).  The delegate paints cards, rounded thumbnails, index
+pills, elided filenames and status badges (including the transient
+``处理中`` display state driven by the active-task uid set) using only theme
+tokens and in-memory cached pixmaps — never disk I/O or decoding.
+
+Responsive layout follows UI-Spec v1.2 §3.1::
+
+    columns = max(1, (viewport_width - 40) // (cell_w + 16))
+    cell_h = cell_w + 36
+    gridSize = (cell_w + 16, cell_h + 16)
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from collections.abc import Iterable
+from typing import Any
+
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelectionModel,
+    QModelIndex,
+    QRectF,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QHelpEvent,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QLabel,
+    QListView,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
 
 from imgconv.gui import icons, strings, theme
+from imgconv.gui.models import ImageItem, ImageListModel, ItemStatus, tooltip_for_item
+from imgconv.gui.thumbnails import ThumbnailManager
 
-__all__ = ["GridView"]
+__all__ = ["GridListView", "GridView", "ThumbnailDelegate"]
+
+_BADGE_TEXT_KEYS = {
+    ItemStatus.ORIGINAL: "grid.badge.original",
+    ItemStatus.PROCESSED: "grid.badge.processed",
+    ItemStatus.DEGRADED: "grid.badge.degraded",
+    ItemStatus.FAILED: "grid.badge.failed",
+}
+_BADGE_COLOR_TOKENS = {
+    ItemStatus.ORIGINAL: (theme.BADGE_ORIGINAL_TEXT, theme.BADGE_ORIGINAL_BG),
+    ItemStatus.PROCESSED: (theme.BADGE_PROCESSED_TEXT, theme.BADGE_PROCESSED_BG),
+    ItemStatus.DEGRADED: (theme.BADGE_DEGRADED_TEXT, theme.BADGE_DEGRADED_BG),
+    ItemStatus.FAILED: (theme.BADGE_FAILED_TEXT, theme.BADGE_FAILED_BG),
+}
+_RUNNING_COLOR_TOKENS = (theme.BADGE_RUNNING_TEXT, theme.BADGE_RUNNING_BG)
 
 
-def _font(size: int, weight: int) -> QFont:
+def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
     font = QFont()
     font.setFamilies(list(theme.FONT_FAMILY_LIST))
     font.setPixelSize(size)
     font.setWeight(QFont.Weight(weight))
+    if letter_spacing:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing)
     return font
 
 
-class GridView(QWidget):
-    """Grid canvas skeleton: canvas colour, padding/gap constants, empty state."""
+def _qcolor(token: str) -> QColor:
+    red, green, blue, alpha = theme.parse_color(token)
+    return QColor(red, green, blue, alpha)
+
+
+def _status_of(item: ImageItem) -> ItemStatus:
+    status = item.status
+    if isinstance(status, ItemStatus):
+        return status
+    try:
+        return ItemStatus(status)
+    except ValueError:
+        return ItemStatus.ORIGINAL
+
+
+class ThumbnailDelegate(QStyledItemDelegate):
+    """Card painter for one grid cell (§11.5 / UI-Spec §4.3/§4.4/§4.8)."""
+
+    def __init__(
+        self,
+        manager: ThumbnailManager | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._manager = manager
+        self._cell_w = theme.CELL_DEFAULT
+        self._cell_h = theme.CELL_DEFAULT + theme.CELL_TEXT_BAND
+        self._running: set[str] = set()
+        self._hovered_row = -1
+        self._dpr = 1.0
+        self._filename_font = _font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_FILENAME_WEIGHT)
+        self._badge_font = _font(
+            theme.FONT_CAPTION_SIZE,
+            theme.FONT_CAPTION_WEIGHT,
+            theme.FONT_CAPTION_LETTER_SPACING,
+        )
+        self._index_font = _font(
+            theme.FONT_CAPTION_SIZE,
+            theme.FONT_CAPTION_WEIGHT,
+            theme.FONT_CAPTION_LETTER_SPACING,
+        )
+        self._placeholder_font = _font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_FOOTNOTE_WEIGHT)
+        self._filename_metrics = QFontMetrics(self._filename_font)
+        self._badge_metrics = QFontMetrics(self._badge_font)
+        self._index_metrics = QFontMetrics(self._index_font)
+        self._color_cache: dict[str, QColor] = {}
+
+    # --- configuration -----------------------------------------------------
+
+    @property
+    def manager(self) -> ThumbnailManager | None:
+        return self._manager
+
+    def set_manager(self, manager: ThumbnailManager | None) -> None:
+        self._manager = manager
+
+    @property
+    def cell_width(self) -> int:
+        return self._cell_w
+
+    @property
+    def cell_height(self) -> int:
+        return self._cell_h
+
+    def set_cell_size(self, cell_w: int, cell_h: int) -> None:
+        self._cell_w = max(1, int(cell_w))
+        self._cell_h = max(1, int(cell_h))
+
+    @property
+    def dpr(self) -> float:
+        return self._dpr
+
+    def set_dpr(self, dpr: float) -> None:
+        self._dpr = max(0.25, float(dpr))
+
+    @property
+    def hovered_row(self) -> int:
+        return self._hovered_row
+
+    def set_hovered_row(self, row: int) -> None:
+        self._hovered_row = int(row)
+
+    # --- transient running display state ----------------------------------
+
+    @property
+    def running_uids(self) -> set[str]:
+        return set(self._running)
+
+    def set_running_uids(self, uids: Iterable[str]) -> None:
+        self._running = {str(uid) for uid in uids}
+
+    def set_running(self, uid: str, running: bool = True) -> None:
+        if running:
+            self._running.add(str(uid))
+        else:
+            self._running.discard(str(uid))
+
+    def clear_running(self) -> None:
+        self._running.clear()
+
+    def is_running(self, uid: str) -> bool:
+        return str(uid) in self._running
+
+    # --- badge / text mapping (testable contract) -------------------------
+
+    def badge_text(self, item: ImageItem) -> str:
+        if self.is_running(item.uid):
+            return strings.STRINGS["grid.badge.running"]
+        return strings.STRINGS[_BADGE_TEXT_KEYS[_status_of(item)]]
+
+    def badge_colors(self, item: ImageItem) -> tuple[str, str]:
+        """Return ``(text_token, background_token)`` for the item badge."""
+        if self.is_running(item.uid):
+            return _RUNNING_COLOR_TOKENS
+        return _BADGE_COLOR_TOKENS[_status_of(item)]
+
+    def badge_info(self, item: ImageItem) -> tuple[str, str, str, bool]:
+        text = self.badge_text(item)
+        foreground, background = self.badge_colors(item)
+        return text, foreground, background, self.is_running(item.uid)
+
+    def index_text(self, row: int) -> str:
+        return strings.get("grid.index", index=int(row) + 1)
+
+    def elided_filename(self, text: str, width: float | None = None) -> str:
+        available = self._cell_w - 2 * theme.CELL_THUMB_PADDING if width is None else width
+        return self._filename_metrics.elidedText(
+            text, Qt.TextElideMode.ElideRight, int(max(0.0, available))
+        )
+
+    def tooltip_for(self, item: ImageItem) -> str:
+        return tooltip_for_item(item, running=self.is_running(item.uid))
+
+    def _color(self, token: str) -> QColor:
+        color = self._color_cache.get(token)
+        if color is None:
+            color = _qcolor(token)
+            self._color_cache[token] = color
+        return color
+
+    # --- QStyledItemDelegate painting -------------------------------------
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        return QSize(
+            self._cell_w + theme.CELL_GAP,
+            self._cell_h + theme.CELL_GAP,
+        )
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        item = index.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(item, ImageItem):
+            return
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = self._hovered_row == index.row()
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            cell = QRectF(option.rect)
+            base = QRectF(cell.left(), cell.top(), self._cell_w, self._cell_h)
+            if hovered:
+                base = base.translated(0.0, -float(theme.CELL_HOVER_LIFT))
+            self._paint_shadow(painter, base, hovered=hovered, selected=selected)
+            ring = float(theme.CELL_SELECTED_RING_WIDTH)
+            if selected:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._color(theme.ACCENT_TINT))
+                painter.drawRoundedRect(base, theme.CELL_RADIUS, theme.CELL_RADIUS)
+                card = base.adjusted(ring, ring, -ring, -ring)
+            else:
+                card = base
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._color(theme.SURFACE))
+            painter.drawRoundedRect(card, theme.CELL_RADIUS, theme.CELL_RADIUS)
+            if selected:
+                painter.setBrush(self._color(theme.ACCENT_TINT))
+                painter.drawRoundedRect(card, theme.CELL_RADIUS, theme.CELL_RADIUS)
+            self._paint_card_border(painter, card, selected=selected, hovered=hovered)
+            pad = float(theme.CELL_THUMB_PADDING)
+            thumb_size = max(0.0, card.width() - 2.0 * pad)
+            thumb = QRectF(card.left() + pad, card.top() + pad, thumb_size, thumb_size)
+            self._paint_thumbnail(painter, thumb, item)
+            self._paint_index(painter, thumb, index.row(), selected=selected)
+            self._paint_text_band(painter, card, thumb, pad, item)
+        finally:
+            painter.restore()
+
+    def _paint_shadow(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        *,
+        hovered: bool,
+        selected: bool,
+    ) -> None:
+        if hovered:
+            base_color = QColor(self._color(theme.CELL_HOVER_BORDER))
+            layers = 5
+            offset = 2.0
+        else:
+            base_color = QColor(self._color(theme.CARD_SHADOW_1_COLOR))
+            layers = 2
+            offset = 1.0
+        spread_step = 1.6 if hovered else 0.8
+        for step in range(layers, 0, -1):
+            layer = QColor(base_color)
+            layer.setAlphaF(max(0.0, base_color.alphaF() / (step + 1.0)))
+            grow = float(step) * spread_step
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(layer)
+            painter.drawRoundedRect(
+                rect.adjusted(-grow, -grow + offset, grow, grow + offset),
+                theme.CELL_RADIUS + grow,
+                theme.CELL_RADIUS + grow,
+            )
+
+    def _paint_card_border(
+        self,
+        painter: QPainter,
+        card: QRectF,
+        *,
+        selected: bool,
+        hovered: bool,
+    ) -> None:
+        if selected:
+            token = theme.ACCENT
+            width = float(theme.CELL_SELECTED_BORDER_WIDTH)
+        elif hovered:
+            token = theme.CELL_HOVER_BORDER
+            width = 1.0
+        else:
+            token = theme.SEP
+            width = float(theme.CELL_BORDER_WIDTH)
+        pen = QPen(self._color(token), width)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        half = width / 2.0
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(
+            card.adjusted(half, half, -half, -half),
+            theme.CELL_RADIUS,
+            theme.CELL_RADIUS,
+        )
+
+    def _paint_thumbnail(self, painter: QPainter, thumb: QRectF, item: ImageItem) -> None:
+        clip = QPainterPath()
+        clip.addRoundedRect(thumb, theme.THUMB_RADIUS, theme.THUMB_RADIUS)
+        painter.save()
+        try:
+            painter.setClipPath(clip)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._color(theme.FILL))
+            painter.drawRect(thumb)
+            pixmap = None
+            if self._manager is not None:
+                pixmap = self._manager.lookup(item, dpr=self._dpr)
+            if pixmap is not None and not pixmap.isNull():
+                ratio = max(0.25, float(pixmap.devicePixelRatio()) or 1.0)
+                logical_w = pixmap.width() / ratio
+                logical_h = pixmap.height() / ratio
+                if logical_w > 0 and logical_h > 0 and thumb.width() > 0 and thumb.height() > 0:
+                    scale = min(thumb.width() / logical_w, thumb.height() / logical_h)
+                    draw_w = logical_w * scale
+                    draw_h = logical_h * scale
+                    target = QRectF(
+                        thumb.left() + (thumb.width() - draw_w) / 2.0,
+                        thumb.top() + (thumb.height() - draw_h) / 2.0,
+                        draw_w,
+                        draw_h,
+                    )
+                    painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+            else:
+                painter.setPen(self._color(theme.LABEL_3))
+                painter.setFont(self._placeholder_font)
+                painter.drawText(thumb, Qt.AlignmentFlag.AlignCenter, "\u2026")
+        finally:
+            painter.restore()
+
+    def _paint_index(
+        self,
+        painter: QPainter,
+        thumb: QRectF,
+        row: int,
+        *,
+        selected: bool,
+    ) -> None:
+        text = self.index_text(row)
+        text_w = self._index_metrics.horizontalAdvance(text)
+        pill = QRectF(
+            thumb.left() + theme.SPACE_1,
+            thumb.top() + theme.SPACE_1,
+            float(text_w + 2 * theme.INDEX_BADGE_PADDING_H),
+            float(theme.INDEX_BADGE_HEIGHT),
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._color(theme.ACCENT if selected else theme.OVERLAY))
+        painter.drawRoundedRect(pill, theme.RADIUS_PILL, theme.RADIUS_PILL)
+        painter.setFont(self._index_font)
+        painter.setPen(self._color(theme.LABEL_ON_ACCENT))
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_text_band(
+        self,
+        painter: QPainter,
+        card: QRectF,
+        thumb: QRectF,
+        pad: float,
+        item: ImageItem,
+    ) -> None:
+        band_top = thumb.bottom()
+        band_h = max(0.0, card.bottom() - band_top)
+        badge_text, fg_token, bg_token, running = self.badge_info(item)
+        text_w = float(self._badge_metrics.horizontalAdvance(badge_text))
+        ring_size = float(theme.BADGE_RING_SIZE) if running else 0.0
+        extra = (ring_size + float(theme.SPACE_1)) if running else 0.0
+        badge_w = float(theme.BADGE_PADDING_H) + extra + text_w + float(theme.BADGE_PADDING_H)
+        badge_h = float(theme.BADGE_HEIGHT)
+        badge = QRectF(
+            card.right() - pad - badge_w,
+            band_top + max(0.0, (band_h - badge_h) / 2.0),
+            badge_w,
+            badge_h,
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._color(bg_token))
+        painter.drawRoundedRect(badge, theme.RADIUS_PILL, theme.RADIUS_PILL)
+        if running:
+            ring_rect = QRectF(
+                badge.left() + float(theme.BADGE_PADDING_H),
+                badge.top() + (badge_h - ring_size) / 2.0,
+                ring_size,
+                ring_size,
+            )
+            half = float(theme.BADGE_RING_WIDTH) / 2.0
+            ring_rect = ring_rect.adjusted(half, half, -half, -half)
+            painter.setPen(QPen(self._color(theme.SEP_STRONG), theme.BADGE_RING_WIDTH))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(ring_rect)
+            arc_pen = QPen(self._color(theme.ACCENT), theme.BADGE_RING_WIDTH)
+            arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(arc_pen)
+            painter.drawArc(ring_rect, 90 * 16, -270 * 16)
+        painter.setFont(self._badge_font)
+        painter.setPen(self._color(fg_token))
+        text_rect = QRectF(
+            badge.left() + float(theme.BADGE_PADDING_H) + extra,
+            badge.top(),
+            text_w,
+            badge_h,
+        )
+        painter.drawText(
+            text_rect,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            badge_text,
+        )
+        filename_left = card.left() + pad
+        filename_width = max(0.0, badge.left() - float(theme.SPACE_2) - filename_left)
+        filename_rect = QRectF(filename_left, band_top, filename_width, band_h)
+        painter.setFont(self._filename_font)
+        painter.setPen(self._color(theme.LABEL))
+        elided = self.elided_filename(item.display_name, width=filename_width)
+        painter.drawText(
+            filename_rect,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            elided,
+        )
+
+    def helpEvent(
+        self,
+        event: QHelpEvent,
+        view: QAbstractItemView,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> bool:  # noqa: N802
+        if event is not None and event.type() == QEvent.Type.ToolTip and index.isValid():
+            item = index.data(Qt.ItemDataRole.UserRole)
+            if isinstance(item, ImageItem):
+                QToolTip.showText(event.globalPos(), self.tooltip_for(item), view)
+                return True
+        return super().helpEvent(event, view, option, index)
+
+
+class GridListView(QListView):
+    """Icon-mode ``QListView`` with grid selection/hover/key handling."""
+
+    selection_changed = Signal()
+    hover_index_changed = Signal(int)
+    viewport_resized = Signal()
+    model_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hovered_row = -1
+        self.setObjectName("gridList")
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setMovement(QListView.Movement.Static)
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setViewportMargins(
+            theme.GRID_PADDING,
+            theme.GRID_PADDING,
+            theme.GRID_PADDING,
+            theme.GRID_PADDING,
+        )
+        radius = theme.SCROLLBAR_WIDTH // 2
+        self.setStyleSheet(
+            "QListView#gridList {"
+            " background-color: transparent;"
+            " border: none;"
+            " outline: none;"
+            " }"
+            "QListView#gridList QScrollBar:vertical {"
+            " background: transparent;"
+            f" width: {theme.SCROLLBAR_WIDTH}px;"
+            " margin: 0px;"
+            " }"
+            "QListView#gridList QScrollBar::handle:vertical {"
+            f" background-color: {theme.SCROLLBAR};"
+            f" border-radius: {radius}px;"
+            f" min-height: {theme.SPACE_6}px;"
+            " }"
+            "QListView#gridList QScrollBar::add-line:vertical,"
+            " QListView#gridList QScrollBar::sub-line:vertical {"
+            " height: 0px;"
+            " }"
+            "QListView#gridList QScrollBar::add-page:vertical,"
+            " QListView#gridList QScrollBar::sub-page:vertical {"
+            " background: transparent;"
+            " }"
+        )
+
+    def setModel(self, model) -> None:  # noqa: N802
+        previous = self.selectionModel()
+        super().setModel(model)
+        current = self.selectionModel()
+        if previous is not None and previous is not current:
+            try:
+                previous.selectionChanged.disconnect(self._emit_selection_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if current is not None:
+            current.selectionChanged.connect(self._emit_selection_changed)
+        self._emit_selection_changed()
+        self.model_changed.emit(model)
+
+    def _emit_selection_changed(self, *args: Any) -> None:
+        self.selection_changed.emit()
+
+    @property
+    def hovered_row(self) -> int:
+        return self._hovered_row
+
+    def select_all(self) -> None:
+        if self.model() is not None and self.model().rowCount() > 0:
+            self.selectAll()
+
+    def clear_selection(self) -> None:
+        selection = self.selectionModel()
+        if selection is not None:
+            selection.clearSelection()
+            selection.clearCurrentIndex()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.select_all()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.selectionModel() is not None:
+            index = self.indexAt(event.position().toPoint())
+            if not index.isValid():
+                self.clear_selection()
+                self.viewport().update()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        index = self.indexAt(event.position().toPoint())
+        row = index.row() if index.isValid() else -1
+        if row != self._hovered_row:
+            self._hovered_row = row
+            self.hover_index_changed.emit(row)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hovered_row != -1:
+            self._hovered_row = -1
+            self.hover_index_changed.emit(-1)
+        super().leaveEvent(event)
+
+    def viewportEvent(self, event) -> bool:  # noqa: N802
+        handled = super().viewportEvent(event)
+        if event.type() == QEvent.Type.Resize:
+            self.viewport_resized.emit()
+        return handled
+
+
+class GridView(QWidget):
+    """Grid canvas: empty state + responsive thumbnail ``QListView``."""
+
+    selection_changed = Signal()
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        model: ImageListModel | None = None,
+        thumbnails: ThumbnailManager | None = None,
+        manager: ThumbnailManager | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("gridView")
         self.setStyleSheet(f"#gridView {{ background-color: {theme.CANVAS}; }}")
         self._cell_w = theme.CELL_DEFAULT
         self._items_count = 0
+        self._columns = 1
+        self._syncing_layout = False
+        self._suppress_model_changed = False
+        self._bound_model: ImageListModel | None = None
+        self._manager = thumbnails or manager or ThumbnailManager(self)
+
+        self.delegate = ThumbnailDelegate(self._manager, self)
+        self.thumbnail_delegate = self.delegate
+        self.view = GridListView(self)
+        self.list_view = self.view
+        self.view.setItemDelegate(self.delegate)
+        self.view.hide()
+        self.view.selection_changed.connect(self._on_selection_changed)
+        self.view.hover_index_changed.connect(self._on_hover_changed)
+        self.view.viewport_resized.connect(self._on_viewport_resized)
+        self.view.model_changed.connect(self._on_view_model_changed)
+        self._connect_manager(self._manager)
 
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(
@@ -75,20 +674,345 @@ class GridView(QWidget):
         self._layout.addWidget(self.empty_state, 0, Qt.AlignmentFlag.AlignCenter)
         self._layout.addStretch(1)
 
+        self._update_view_geometry()
+        self._update_layout()
+        self.empty_state.raise_()
+        if model is not None:
+            self.set_model(model)
+
+    # --- manager / model wiring -------------------------------------------
+
+    def _connect_manager(self, manager: ThumbnailManager | None) -> None:
+        if manager is None:
+            return
+        manager.thumbnail_changed.connect(self._on_thumbnail_changed)
+
+    def _disconnect_manager(self, manager: ThumbnailManager | None) -> None:
+        if manager is None:
+            return
+        try:
+            manager.thumbnail_changed.disconnect(self._on_thumbnail_changed)
+        except (RuntimeError, TypeError):
+            pass
+
+    @property
+    def manager(self) -> ThumbnailManager:
+        return self._manager
+
+    @property
+    def thumbnail_manager(self) -> ThumbnailManager:
+        return self._manager
+
+    @property
+    def thumbnails(self) -> ThumbnailManager:
+        return self._manager
+
+    def set_manager(self, manager: ThumbnailManager) -> None:
+        if manager is self._manager:
+            return
+        self._disconnect_manager(self._manager)
+        self._manager = manager
+        self._connect_manager(manager)
+        self.delegate.set_manager(manager)
+        self.refresh_thumbnails()
+
+    set_thumbnails = set_manager
+    set_thumbnail_manager = set_manager
+
+    def _detach_model(self) -> None:
+        if self._bound_model is not None:
+            for signal, slot in (
+                (self._bound_model.rowsInserted, self._on_rows_inserted),
+                (self._bound_model.rowsRemoved, self._on_rows_removed),
+                (self._bound_model.modelReset, self._on_model_reset),
+                (self._bound_model.dataChanged, self._on_data_changed),
+            ):
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+
+    def _attach_model(self, model: ImageListModel | None) -> None:
+        self._detach_model()
+        self._bound_model = model
+        if model is not None:
+            model.rowsInserted.connect(self._on_rows_inserted)
+            model.rowsRemoved.connect(self._on_rows_removed)
+            model.modelReset.connect(self._on_model_reset)
+            model.dataChanged.connect(self._on_data_changed)
+        self._sync_from_model()
+
+    def set_model(self, model: ImageListModel | None) -> None:
+        if self.view.model() is not model:
+            self._suppress_model_changed = True
+            try:
+                self.view.setModel(model)
+            finally:
+                self._suppress_model_changed = False
+        self._attach_model(model)
+
+    bind_model = set_model
+    setModel = set_model  # noqa: N815
+
+    def _on_view_model_changed(self, model: ImageListModel | None) -> None:
+        if self._suppress_model_changed or model is self._bound_model:
+            return
+        self._attach_model(model)
+
+    @property
+    def model(self) -> ImageListModel | None:
+        return self._bound_model
+
+    def _sync_from_model(self) -> None:
+        model = self._bound_model
+        count = model.rowCount() if model is not None else 0
+        self.set_items_count(count)
+
+    def _on_rows_inserted(self, parent: QModelIndex, first: int, last: int) -> None:
+        model = self._bound_model
+        if model is None:
+            return
+        self.set_items_count(model.rowCount())
+        items = model.items()
+        for row in range(max(0, first), min(last, len(items) - 1) + 1):
+            self._request_item(items[row])
+        self._update_layout()
+
+    def _on_rows_removed(self, parent: QModelIndex, first: int, last: int) -> None:
+        model = self._bound_model
+        if model is None:
+            return
+        self.set_items_count(model.rowCount())
+        self._update_layout()
+
+    def _on_model_reset(self) -> None:
+        self._sync_from_model()
+        self.refresh_thumbnails()
+        self._update_layout()
+
+    def _on_data_changed(
+        self, top_left: QModelIndex, bottom_right: QModelIndex, roles=None
+    ) -> None:
+        model = self._bound_model
+        if model is None:
+            return
+        items = model.items()
+        if top_left.isValid() and bottom_right.isValid():
+            start = max(0, top_left.row())
+            end = min(bottom_right.row(), len(items) - 1)
+            for row in range(start, end + 1):
+                self._request_item(items[row])
+        self.view.viewport().update()
+
+    def _on_thumbnail_changed(self, uid: str, state_rev: int = 0) -> None:
+        model = self._bound_model
+        if model is None:
+            return
+        row = model.row_for_uid(uid)
+        if row is None:
+            return
+        index = model.index(row, 0)
+        self.view.update(index)
+        self.view.viewport().update()
+
+    def _on_selection_changed(self) -> None:
+        self.selection_changed.emit()
+
+    def _on_hover_changed(self, row: int) -> None:
+        self.delegate.set_hovered_row(row)
+        self.view.viewport().update()
+
+    def _on_viewport_resized(self) -> None:
+        if self._syncing_layout:
+            return
+        if self._compute_columns() != self._columns:
+            self._update_layout()
+
+    # --- responsive layout ------------------------------------------------
+
     @property
     def cell_width(self) -> int:
         """Current thumbnail cell width in logical pixels."""
         return self._cell_w
 
+    @property
+    def cell_height(self) -> int:
+        return self._cell_w + theme.CELL_TEXT_BAND
+
+    @property
+    def grid_size(self) -> QSize:
+        return QSize(
+            self._cell_w + theme.CELL_GAP,
+            self.cell_height + theme.CELL_GAP,
+        )
+
+    def _compute_columns(self, width: int | None = None) -> int:
+        viewport_width = self.view.width() if width is None else int(width)
+        if viewport_width <= 0:
+            viewport_width = max(0, self.width())
+        available = viewport_width - 2 * theme.GRID_PADDING
+        cell = self._cell_w + theme.CELL_GAP
+        return max(1, available // cell)
+
+    @property
+    def columns(self) -> int:
+        self._columns = self._compute_columns()
+        return self._columns
+
+    def column_count(self) -> int:
+        return self.columns
+
+    @property
+    def viewport_width(self) -> int:
+        width = self.view.width()
+        return width if width > 0 else self.width()
+
+    def _update_view_geometry(self) -> None:
+        if self.view.geometry() != self.rect():
+            self.view.setGeometry(self.rect())
+
+    def _update_layout(self, force: bool = False) -> None:
+        if self._syncing_layout:
+            return
+        self._syncing_layout = True
+        try:
+            self._update_view_geometry()
+            columns = self._compute_columns()
+            cell_h = self.cell_height
+            dpr = float(self.devicePixelRatioF())
+            self.delegate.set_cell_size(self._cell_w, cell_h)
+            self.delegate.set_dpr(dpr)
+            self._columns = columns
+            grid = QSize(self._cell_w + theme.CELL_GAP, cell_h + theme.CELL_GAP)
+            if force or self.view.gridSize() != grid:
+                self.view.setGridSize(grid)
+            self.view.doItemsLayout()
+            self.view.viewport().update()
+        finally:
+            self._syncing_layout = False
+
     def set_cell_width(self, width: int) -> None:
-        """Clamp and store the cell width (delegate rendering lands T-GUI-03)."""
-        self._cell_w = max(theme.CELL_MIN, min(theme.CELL_MAX, int(width)))
+        clamped = max(theme.CELL_MIN, min(theme.CELL_MAX, int(width)))
+        if clamped == self._cell_w:
+            return
+        self._cell_w = clamped
+        self._update_layout()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_view_geometry()
+        self._update_layout()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_view_geometry()
+        self._update_layout()
 
     def set_items_count(self, count: int) -> None:
         """Update the session row count and toggle the empty state."""
         self._items_count = max(0, int(count))
-        self.empty_state.setVisible(self._items_count == 0)
+        empty = self._items_count == 0
+        self.empty_state.setVisible(empty)
+        if empty:
+            self.view.hide()
+            self.empty_state.raise_()
+        else:
+            self._update_view_geometry()
+            self.view.show()
+            self.view.raise_()
+        self._layout.invalidate()
 
     def item_count(self) -> int:
         """Return the row count last applied through :meth:`set_items_count`."""
         return self._items_count
+
+    # --- selection / target semantics (§10.7) -----------------------------
+
+    @property
+    def selection_model(self) -> QItemSelectionModel | None:
+        return self.view.selectionModel()
+
+    def selected_rows(self) -> list[int]:
+        selection = self.view.selectionModel()
+        if selection is None:
+            return []
+        return sorted({index.row() for index in selection.selectedIndexes()})
+
+    def selected_items(self) -> list[ImageItem]:
+        model = self._bound_model
+        if model is None:
+            return []
+        items = model.items()
+        return [items[row] for row in self.selected_rows() if 0 <= row < len(items)]
+
+    def selected_uids(self) -> list[str]:
+        return [item.uid for item in self.selected_items()]
+
+    def selected_count(self) -> int:
+        return len(self.selected_rows())
+
+    def target_uids(self) -> list[str]:
+        """Selected uids in model order; all uids when nothing is selected."""
+        model = self._bound_model
+        if model is None or model.rowCount() <= 0:
+            return []
+        selected = self.selected_uids()
+        if selected:
+            return selected
+        return [item.uid for item in model.items()]
+
+    def select_all(self) -> None:
+        self.view.select_all()
+
+    def clear_selection(self) -> None:
+        self.view.clear_selection()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.select_all()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # --- transient running display state ----------------------------------
+
+    @property
+    def running_uids(self) -> set[str]:
+        return self.delegate.running_uids
+
+    def set_running_uids(self, uids: Iterable[str]) -> None:
+        self.delegate.set_running_uids(uids)
+        self.view.viewport().update()
+
+    def set_running(self, uid: str, running: bool = True) -> None:
+        self.delegate.set_running(uid, running)
+        self.view.viewport().update()
+
+    def clear_running(self) -> None:
+        self.delegate.clear_running()
+        self.view.viewport().update()
+
+    # --- thumbnail requests ------------------------------------------------
+
+    def _request_item(self, item: ImageItem | None, *, force: bool = False) -> None:
+        if item is None or self._manager is None:
+            return
+        try:
+            dpr = float(self.view.devicePixelRatioF())
+            self._manager.request(item, dpr=dpr, force=force)
+        except Exception:
+            # Thumbnail generation must never break list interaction.
+            pass
+
+    def refresh_thumbnails(self, *, force: bool = False) -> None:
+        model = self._bound_model
+        if model is None:
+            return
+        for item in model.items():
+            self._request_item(item, force=force)
+
+    def refresh_item(self, uid: str, *, force: bool = False) -> None:
+        model = self._bound_model
+        if model is None:
+            return
+        self._request_item(model.item_for_uid(uid), force=force)

@@ -15,7 +15,17 @@ from typing import Any
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QObject, Qt
 
-__all__ = ["ImageItem", "ImageListModel", "ItemStatus", "ProcessParams"]
+from imgconv.core.converter import ConvertOptions
+from imgconv.gui import strings
+
+__all__ = [
+    "ImageItem",
+    "ImageListModel",
+    "ItemStatus",
+    "ProcessParams",
+    "opts_from_params",
+    "tooltip_for_item",
+]
 
 
 class ItemStatus(str, Enum):
@@ -40,6 +50,48 @@ class ProcessParams:
     grayscale: bool = False
     bw: bool = False
     dpi: int | None = None
+
+
+def opts_from_params(params: ProcessParams | None) -> ConvertOptions:
+    """Map GUI :class:`ProcessParams` onto core :class:`ConvertOptions` (FR-23).
+
+    ``None`` (source view) yields default options so the thumbnail pipeline can
+    call ``decode_image(path, ConvertOptions())``; the eight FR-15/23 switches
+    map 1:1 to the same-named ``ConvertOptions`` fields (ARCHITECTURE §10.6).
+    """
+    if params is None:
+        return ConvertOptions()
+    return ConvertOptions(
+        perspective=bool(params.perspective),
+        orient=params.orient,
+        deskew=bool(params.deskew),
+        trim=bool(params.trim),
+        brightness=params.brightness,
+        contrast=params.contrast,
+        grayscale=bool(params.grayscale),
+        bw=bool(params.bw),
+        dpi=params.dpi,
+    )
+
+
+def tooltip_for_item(item: ImageItem, *, running: bool = False) -> str:
+    """Return the thumbnail/cell tooltip for *item* (ARCHITECTURE §11.5).
+
+    Original/processed items expose the full filename (existing T-GUI-01/02
+    contract); degraded/failed items add the status detail from ``strings``.
+    The transient running state has no dedicated tooltip string yet, so the
+    running badge label itself is reported (flagged to Primary Dev in the PR).
+    """
+    newline = chr(10)
+    if running:
+        return item.display_name + newline + strings.STRINGS["grid.badge.running"]
+    if item.status is ItemStatus.DEGRADED:
+        detail = strings.get("grid.tooltip.degraded", steps=", ".join(item.degraded_steps))
+        return item.display_name + newline + detail
+    if item.status is ItemStatus.FAILED:
+        detail = strings.get("grid.tooltip.failed", reason=item.error or "")
+        return item.display_name + newline + detail
+    return item.display_name
 
 
 @dataclass
@@ -73,11 +125,18 @@ class ImageListModel(QAbstractListModel):
         if not index.isValid() or not 0 <= index.row() < len(self._items):
             return None
         item = self._items[index.row()]
-        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+        if role == Qt.ItemDataRole.DisplayRole:
             return item.display_name
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return tooltip_for_item(item)
         if role == Qt.ItemDataRole.UserRole:
             return item
         return None
+
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        if not index.isValid() or not 0 <= index.row() < len(self._items):
+            return Qt.ItemFlag.NoItemFlags
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
     def items(self) -> tuple[ImageItem, ...]:
         """Return a read-only snapshot of the current rows."""
@@ -86,6 +145,22 @@ class ImageListModel(QAbstractListModel):
     def source_keys(self) -> set[str]:
         """Return the canonical source keys of every row currently listed."""
         return {item.source_key for item in self._items}
+
+    def uids(self) -> list[str]:
+        """Return every row uid in model order (snapshot)."""
+        return [item.uid for item in self._items]
+
+    def row_for_uid(self, uid: str) -> int | None:
+        """Return the current row of *uid*, or ``None`` when not listed."""
+        for row, item in enumerate(self._items):
+            if item.uid == uid:
+                return row
+        return None
+
+    def item_for_uid(self, uid: str) -> ImageItem | None:
+        """Return the item whose uid is *uid*, or ``None``."""
+        row = self.row_for_uid(uid)
+        return None if row is None else self._items[row]
 
     def append_items(self, items: Sequence[ImageItem]) -> None:
         """Append *items* to the end in order, emitting ``rowsInserted``.

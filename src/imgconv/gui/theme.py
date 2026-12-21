@@ -136,6 +136,22 @@ EMPTY_ICON_SIZE = 96
 EMPTY_STATE_SPACING = SPACE_2
 SCROLLBAR_WIDTH = 10
 
+# --- sizes: thumbnail card / badge details (UI-Spec §4.3/§4.4; T-GUI-03) ----
+# Added as derived tokens for the Delegate so no magic sizes live in
+# ``grid_view.py`` (ARCHITECTURE.md §11.1).
+CELL_THUMB_PADDING = 6
+CELL_BORDER_WIDTH = 0.5
+CELL_HOVER_LIFT = 2
+CELL_SELECTED_BORDER_WIDTH = 2
+CELL_SELECTED_RING_WIDTH = 3
+BADGE_HEIGHT = 20
+BADGE_PADDING_H = SPACE_2
+BADGE_RING_SIZE = 16
+BADGE_RING_WIDTH = 2
+INDEX_BADGE_HEIGHT = 18
+INDEX_BADGE_PADDING_H = SPACE_2
+CARD_SHADOW_1_COLOR = "rgba(0,0,0,0.06)"
+
 # --- sizes: controls / dialogs / progress -----------------------------------
 CONTROL_HEIGHT = 28
 BUTTON_HEIGHT = 32
