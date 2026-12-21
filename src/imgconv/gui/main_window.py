@@ -6,11 +6,11 @@ empty state, the non-modal :class:`NoticeBar` slot above the status bar and
 the 32px status bar with its five fields.  Native title bar, 1280×800
 default size and 960×600 minimum size follow UI-Spec v1.2.
 
-All five big buttons stay enabled; when the session list is empty the four
-execution groups are disabled inside their menus, while import and OCR
-configuration actions remain available (PRD FR-19 / §11.3).  Business
-handlers (import/process/export/OCR dialogs) are wired in later T-GUI
-tasks; the T-GUI-13 about button/dialog is intentionally absent here.
+All five business big buttons stay enabled; when the session list is empty
+the four execution groups are disabled inside their menus, while import and
+OCR configuration actions remain available (PRD FR-19 / §11.3).  A permanent
+always-enabled About button sits at the right edge of the toolbar and opens
+the modal :class:`AboutDialog` (ARCHITECTURE.md §11.10; T-GUI-13).
 """
 
 from __future__ import annotations
@@ -19,10 +19,22 @@ import os
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QThreadPool
-from PySide6.QtGui import QAction, QActionGroup, QFont
+from PySide6.QtCore import QPointF, QSize, Qt, QThreadPool
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -36,6 +48,7 @@ from PySide6.QtWidgets import (
 from imgconv.core.guiops import ImportCandidate
 from imgconv.gui import icons, strings, theme
 from imgconv.gui.dialogs import (
+    AboutDialog,
     DialogProvider,
     ImageProcessDialog,
     NoticeBar,
@@ -115,6 +128,140 @@ def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
     if letter_spacing:
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing)
     return font
+
+
+def _qcolor(token: str) -> QColor:
+    red, green, blue, alpha = theme.parse_color(token)
+    return QColor(red, green, blue, alpha)
+
+
+def _about_icon(color_token: str, size: int = theme.ABOUT_ICON_SIZE) -> QIcon:
+    """Return the self-drawn ⓘ line icon at *size* logical pixels."""
+    scale = 2
+    physical = max(1, int(size)) * scale
+    pixmap = QPixmap(physical, physical)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.scale(float(scale), float(scale))
+    color = _qcolor(color_token)
+    pen = QPen(color)
+    pen.setWidthF(theme.ICON_STROKE)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    center = float(size) / 2.0
+    radius = float(size) / 2.0 - theme.ICON_STROKE / 2.0 - 0.7
+    painter.drawEllipse(QPointF(center, center), radius, radius)
+    painter.drawLine(
+        QPointF(center, center - radius * 0.16),
+        QPointF(center, center + radius * 0.56),
+    )
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(color))
+    painter.drawEllipse(QPointF(center, center - radius * 0.48), 0.85, 0.85)
+    painter.end()
+    pixmap.setDevicePixelRatio(float(scale))
+    return QIcon(pixmap)
+
+
+class _AboutButton(QToolButton):
+    """Always-enabled About pill at the toolbar's right edge (§4.9/§11.10)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hovered = False
+        self.setObjectName("aboutButton")
+        tooltip = strings.STRINGS["toolbar.about.tooltip"]
+        self.setText(strings.STRINGS["toolbar.about"])
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._icon_default = _about_icon(theme.LABEL_2)
+        self._icon_hover = _about_icon(theme.ACCENT)
+        self.setIcon(self._icon_default)
+        self.setIconSize(QSize(theme.ABOUT_ICON_SIZE, theme.ABOUT_ICON_SIZE))
+        self.setFixedHeight(theme.ABOUT_BUTTON_HEIGHT)
+        self.setFont(_font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_HEADLINE_WEIGHT))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setEnabled(True)
+        self.setProperty("hovered", False)
+        self.setProperty("focused", False)
+        self.setStyleSheet(self._stylesheet())
+        self.pressed.connect(self._update_shadow)
+        self.released.connect(self._update_shadow)
+
+    def _stylesheet(self) -> str:
+        return (
+            f"QToolButton#aboutButton {{"
+            f" background-color: {theme.ABOUT_BUTTON_BG};"
+            f" color: {theme.LABEL};"
+            f" border: {theme.CONTROL_BORDER_WIDTH}px solid {theme.SEP};"
+            f" border-radius: {theme.RADIUS_PILL}px;"
+            f" padding-left: {theme.ABOUT_BUTTON_PADDING_V}px;"
+            f" padding-right: {theme.ABOUT_BUTTON_PADDING_H}px;"
+            f" }}"
+            f"QToolButton#aboutButton:hover {{"
+            f" background-color: {theme.SURFACE};"
+            f" border-color: {theme.SEP_STRONG};"
+            f" }}"
+            f"QToolButton#aboutButton:pressed {{"
+            f" background-color: {theme.FILL};"
+            f" border-color: {theme.SEP};"
+            f" }}"
+            f"QToolButton#aboutButton:focus {{"
+            f" border: {theme.CONTROL_BORDER_WIDTH}px solid {theme.ACCENT};"
+            f" }}"
+        )
+
+    def _update_shadow(self) -> None:
+        effect = self.graphicsEffect()
+        if self.hasFocus():
+            if not isinstance(effect, QGraphicsDropShadowEffect):
+                effect = QGraphicsDropShadowEffect(self)
+                self.setGraphicsEffect(effect)
+            effect.setBlurRadius(float(theme.CONTROL_GLOW_BLUR))
+            effect.setOffset(0.0, 0.0)
+            effect.setColor(_qcolor(theme.ACCENT_TINT))
+            return
+        if self._hovered and not self.isDown():
+            if not isinstance(effect, QGraphicsDropShadowEffect):
+                effect = QGraphicsDropShadowEffect(self)
+                self.setGraphicsEffect(effect)
+            effect.setBlurRadius(float(theme.BUTTON_PRIMARY_SHADOW_BLUR))
+            effect.setOffset(0.0, float(theme.BUTTON_PRIMARY_SHADOW_OFFSET_Y))
+            effect.setColor(_qcolor(theme.CARD_SHADOW_1_COLOR))
+            return
+        if effect is not None:
+            self.setGraphicsEffect(None)
+
+    def _set_hovered(self, hovered: bool) -> None:
+        if self._hovered == hovered:
+            return
+        self._hovered = hovered
+        self.setProperty("hovered", hovered)
+        self.setIcon(self._icon_hover if hovered else self._icon_default)
+        self._update_shadow()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        self.setProperty("focused", True)
+        self._update_shadow()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.setProperty("focused", False)
+        self._update_shadow()
 
 
 class StatusBar(QWidget):
@@ -260,6 +407,7 @@ class MainWindow(QMainWindow):
         self.menus: dict[str, QMenu] = {}
         self.buttons: dict[str, QToolButton] = {}
         self.tool_buttons: list[QToolButton] = []
+        self.about_dialog: AboutDialog | None = None
         self.batch_pool = QThreadPool(self)
         self.batch_pool.setMaxThreadCount(BATCH_POOL_MAX_THREADS)
         self.import_signals = TaskSignals(self)
@@ -391,7 +539,35 @@ class MainWindow(QMainWindow):
             setattr(self, f"{key}_button", button)
             layout.addWidget(button)
         layout.addStretch(1)
+        self.aboutButton = _AboutButton(toolbar)
+        self.about_button = self.aboutButton
+        self.aboutButton.clicked.connect(self._on_about_clicked)
+        layout.addWidget(self.aboutButton)
         return toolbar
+
+    def _close_open_popups(self) -> None:
+        """Close any open toolbar dropdown or grid context menu first."""
+        for _ in range(8):
+            popup = QApplication.activePopupWidget()
+            if popup is None:
+                break
+            popup.close()
+        context_menu = self.grid.last_context_menu
+        if context_menu is not None and context_menu.isVisible():
+            context_menu.close()
+        for menu in list(self.findChildren(QMenu)):
+            if menu.isVisible():
+                menu.close()
+
+    def _on_about_clicked(self) -> None:
+        self._close_open_popups()
+        dialog = AboutDialog(self)
+        self.about_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self.activateWindow()
+            self.aboutButton.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _build_import_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(strings.STRINGS["toolbar.import"], parent)
@@ -1063,6 +1239,7 @@ class MainWindow(QMainWindow):
         self.actions["menu.ocr.model_reset"].setEnabled(self.ocr_model_dir is not None)
         for button in self.tool_buttons:
             button.setEnabled(True)
+        self.aboutButton.setEnabled(True)
 
     def _update_action_states(self) -> None:
         self._apply_list_state(not self.is_list_empty())

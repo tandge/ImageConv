@@ -51,10 +51,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from imgconv.gui import strings, theme
+import imgconv
+from imgconv.gui import icons, strings, theme
 from imgconv.gui.models import ProcessParams, format_process_summary
 
-__all__ = ["DialogProvider", "ImageProcessDialog", "NoticeBar", "QtDialogProvider"]
+__all__ = [
+    "AboutDialog",
+    "DialogProvider",
+    "ImageProcessDialog",
+    "NoticeBar",
+    "QtDialogProvider",
+]
 
 _INTEGER_RE = re.compile(r"[+-]?\d+")
 _TONE_MIN = -100
@@ -245,6 +252,259 @@ class NoticeBar(QWidget):
         """Hide the current notification and cancel its auto-hide timer."""
         self.auto_hide_timer.stop()
         self.hide()
+
+
+_SHADOW_RE = re.compile(
+    r"(-?\d+(?:\.\d+)?)px\s+(-?\d+(?:\.\d+)?)px\s+(-?\d+(?:\.\d+)?)px\s+"
+    r"(rgba?\([^)]+\)|#[0-9A-Fa-f]{6})"
+)
+
+
+def _shadow_from_css(css: str) -> tuple[float, float, float, QColor]:
+    """Return ``(dx, dy, blur, color)`` for the first CSS box-shadow layer."""
+    match = _SHADOW_RE.search(css)
+    if match is None:
+        return (
+            0.0,
+            0.0,
+            float(theme.DIALOG_PROCESS_SHADOW_BLUR),
+            _qcolor(theme.DIALOG_PROCESS_SHADOW_COLOR),
+        )
+    dx, dy, blur = (float(match.group(index)) for index in (1, 2, 3))
+    return dx, dy, blur, _qcolor(match.group(4))
+
+
+class _AboutIconLabel(QLabel):
+    """96px application icon label with rounded clipping and empty placeholder."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("aboutIcon")
+        self.setFixedSize(theme.DIALOG_ABOUT_ICON, theme.DIALOG_ABOUT_ICON)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        radius = float(theme.DIALOG_ABOUT_ICON_RADIUS)
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(path)
+        pixmap = self.pixmap()
+        if pixmap is not None and not pixmap.isNull():
+            painter.drawPixmap(self.rect(), pixmap)
+        else:
+            painter.fillPath(path, _qcolor(theme.FILL))
+        painter.end()
+
+
+class AboutDialog(QDialog):
+    """Modal About dialog with app icon, version and verbatim copyright.
+
+    Visual contract: UI-Spec v1.2 §3.5/§4.10; ARCHITECTURE.md §11.10 / ADR-36.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("aboutDialog")
+        self.setWindowTitle(strings.STRINGS["dialog.about.title"])
+        self.setModal(True)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+        self._build_ui()
+        self._fit_to_parent()
+
+    # --- construction ------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(theme.SPACE_6, theme.SPACE_6, theme.SPACE_6, theme.SPACE_6)
+        outer.setSpacing(0)
+        outer.addStretch(1)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        row.addStretch(1)
+
+        self.card = QFrame(self)
+        self.card.setObjectName("aboutCard")
+        self.card.setFixedWidth(theme.DIALOG_ABOUT_WIDTH)
+        self.card.setStyleSheet(
+            f"QFrame#aboutCard {{ background-color: {theme.MENU_MATERIAL}; "
+            f"border: {theme.CONTROL_BORDER_WIDTH}px solid {theme.SEP}; "
+            f"border-radius: {theme.DIALOG_ABOUT_RADIUS}px; }}"
+        )
+        dx, dy, blur, color = _shadow_from_css(theme.SHADOW_3)
+        self.card_shadow = QGraphicsDropShadowEffect(self.card)
+        self.card_shadow.setBlurRadius(blur)
+        self.card_shadow.setOffset(dx, dy)
+        self.card_shadow.setColor(color)
+        self.card.setGraphicsEffect(self.card_shadow)
+        row.addWidget(self.card)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(1)
+
+        card_layout = QVBoxLayout(self.card)
+        padding_top, padding_h, padding_bottom = theme.DIALOG_ABOUT_PADDING
+        card_layout.setContentsMargins(padding_h, padding_top, padding_h, padding_bottom)
+        card_layout.setSpacing(0)
+
+        self.icon_label = _AboutIconLabel(self.card)
+        pixmap = icons.about_pixmap(theme.DIALOG_ABOUT_ICON)
+        if not pixmap.isNull():
+            self.icon_label.setPixmap(pixmap)
+        self.icon_shadow = QGraphicsDropShadowEffect(self.icon_label)
+        self.icon_shadow.setBlurRadius(float(theme.DIALOG_ABOUT_ICON_RADIUS))
+        self.icon_shadow.setOffset(0.0, float(theme.SPACE_2))
+        self.icon_shadow.setColor(_qcolor(theme.DIALOG_PROCESS_SHADOW_COLOR))
+        self.icon_label.setGraphicsEffect(self.icon_shadow)
+        card_layout.addWidget(self.icon_label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        card_layout.addSpacing(theme.SPACE_3)
+        self.name_label = QLabel(strings.STRINGS["app.name"], self.card)
+        self.name_label.setObjectName("aboutName")
+        self.name_label.setFont(_font(theme.FONT_ABOUT_NAME_SIZE, theme.FONT_ABOUT_NAME_WEIGHT))
+        self.name_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.name_label.setStyleSheet(f"color: {theme.LABEL};")
+        card_layout.addWidget(self.name_label)
+
+        card_layout.addSpacing(theme.SPACE_1)
+        self.version_label = QLabel(
+            strings.get("dialog.about.version", version=imgconv.__version__), self.card
+        )
+        self.version_label.setObjectName("aboutVersion")
+        self.version_label.setFont(_font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_FOOTNOTE_WEIGHT))
+        self.version_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.version_label.setStyleSheet(f"color: {theme.LABEL_2};")
+        card_layout.addWidget(self.version_label)
+
+        card_layout.addSpacing(theme.SPACE_3)
+        self.desc_label = QLabel(strings.STRINGS["dialog.about.desc"], self.card)
+        self.desc_label.setObjectName("aboutDesc")
+        self.desc_label.setFont(_font(theme.FONT_BODY_SIZE, theme.FONT_BODY_WEIGHT))
+        self.desc_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.desc_label.setWordWrap(True)
+        self.desc_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.desc_label.setStyleSheet(f"color: {theme.LABEL_2};")
+        self.desc_label.setProperty("lineHeight", theme.LINE_HEIGHT_ABOUT_DESC)
+        card_layout.addWidget(self.desc_label)
+
+        card_layout.addSpacing(theme.SPACE_4)
+        self.copyright_block = QFrame(self.card)
+        self.copyright_block.setObjectName("aboutCopyrightBlock")
+        self.copyright_block.setStyleSheet(
+            f"QFrame#aboutCopyrightBlock {{ background-color: {theme.FILL}; "
+            f"border: none; border-radius: {theme.RADIUS_MD}px; }}"
+        )
+        block_layout = QVBoxLayout(self.copyright_block)
+        block_layout.setContentsMargins(theme.SPACE_3, theme.SPACE_3, theme.SPACE_3, theme.SPACE_3)
+        block_layout.setSpacing(theme.SPACE_1)
+
+        self.copyright_title_label = QLabel(
+            strings.STRINGS["dialog.about.copyright_title"], self.copyright_block
+        )
+        self.copyright_title_label.setObjectName("aboutCopyrightTitle")
+        self.copyright_title_label.setFont(
+            _font(theme.FONT_HEADLINE_SIZE, theme.FONT_HEADLINE_WEIGHT)
+        )
+        self.copyright_title_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.copyright_title_label.setStyleSheet(f"color: {theme.LABEL};")
+        block_layout.addWidget(self.copyright_title_label)
+
+        self.copyright_label = QLabel(imgconv.COPYRIGHT_NOTICE, self.copyright_block)
+        self.copyright_label.setObjectName("aboutCopyright")
+        self.copyright_label.setFont(_font(theme.FONT_CAPTION_SIZE, theme.FONT_CAPTION_WEIGHT))
+        self.copyright_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.copyright_label.setWordWrap(True)
+        self.copyright_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.copyright_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.copyright_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        self.copyright_label.setStyleSheet(f"color: {theme.LABEL_2}; background: transparent;")
+        block_layout.addWidget(self.copyright_label)
+        card_layout.addWidget(self.copyright_block)
+
+        card_layout.addSpacing(theme.SPACE_5)
+        self.close_button = QPushButton(strings.STRINGS["dialog.about.close"], self.card)
+        self.close_button.setObjectName("aboutCloseButton")
+        self.close_button.setFixedHeight(theme.BUTTON_HEIGHT)
+        self.close_button.setMinimumWidth(theme.DIALOG_ABOUT_ICON)
+        self.close_button.setFont(_font(theme.FONT_BODY_SIZE, theme.FONT_HEADLINE_WEIGHT))
+        self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_button.setDefault(True)
+        self.close_button.setAutoDefault(True)
+        self.close_button.setStyleSheet(
+            f"QPushButton#aboutCloseButton {{ background-color: {theme.ACCENT}; "
+            f"color: {theme.LABEL_ON_ACCENT}; border: none; "
+            f"border-radius: {theme.BUTTON_RADIUS}px; "
+            f"padding: 0px {theme.SPACE_4}px; }}"
+            f"QPushButton#aboutCloseButton:hover {{ background-color: {theme.ACCENT_HOVER}; }}"
+            f"QPushButton#aboutCloseButton:pressed {{ "
+            f"background-color: {theme.ACCENT_PRESSED}; }}"
+        )
+        self.close_button.clicked.connect(self.accept)
+        card_layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.about_icon = self.icon_label
+        self.about_name = self.name_label
+        self.about_version = self.version_label
+        self.about_desc = self.desc_label
+        self.about_copyright_title = self.copyright_title_label
+        self.about_copyright = self.copyright_label
+        self.about_close_button = self.close_button
+
+    # --- geometry / lifecycle ---------------------------------------------
+
+    def _fit_to_parent(self) -> None:
+        parent = self.parentWidget()
+        if parent is not None:
+            window = parent.window()
+            top_left = window.mapToGlobal(QPoint(0, 0))
+            self.setGeometry(top_left.x(), top_left.y(), window.width(), window.height())
+            self._update_card_width()
+            return
+        self.card.setFixedWidth(theme.DIALOG_ABOUT_WIDTH)
+        layout = self.card.layout()
+        if layout is not None:
+            layout.activate()
+        self.adjustSize()
+        self._update_card_width()
+
+    def _update_card_width(self) -> None:
+        available = self.width() - 2 * theme.SPACE_6
+        width = max(1, min(theme.DIALOG_ABOUT_WIDTH, available))
+        if self.card.width() != width:
+            self.card.setFixedWidth(width)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "card"):
+            self._update_card_width()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._fit_to_parent()
+        super().showEvent(event)
+        self.close_button.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), _qcolor(theme.OVERLAY))
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if not self.card.geometry().contains(event.position().toPoint()):
+            self.reject()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 def _field_stylesheet(kind: str, object_name: str, *, border: str) -> str:
