@@ -34,14 +34,31 @@ from PySide6.QtWidgets import (
 
 from imgconv.core.guiops import ImportCandidate
 from imgconv.gui import icons, strings, theme
-from imgconv.gui.dialogs import DialogProvider, NoticeBar, QtDialogProvider
+from imgconv.gui.dialogs import (
+    DialogProvider,
+    ImageProcessDialog,
+    NoticeBar,
+    QtDialogProvider,
+)
 from imgconv.gui.grid_view import GridView
-from imgconv.gui.models import ImageItem, ImageListModel, ItemStatus
-from imgconv.gui.thumbnails import ThumbnailManager
+from imgconv.gui.models import (
+    ImageItem,
+    ImageListModel,
+    ItemStatus,
+    ProcessParams,
+    format_process_degraded,
+    format_process_failed,
+    format_process_summary,
+)
+from imgconv.gui.thumbnails import ThumbnailManager, dpr_bucket
 from imgconv.gui.workers import (
     BATCH_POOL_MAX_THREADS,
     ImportResult,
     ImportTask,
+    ProcessBatchResult,
+    ProcessResult,
+    ProcessTarget,
+    ProcessTask,
     TaskSignals,
 )
 
@@ -81,6 +98,7 @@ _ALWAYS_ENABLED_ACTION_KEYS = (
     "menu.ocr.model_dir",
 )
 _IMPORT_DETAIL_LIMIT = 10
+_PROCESS_DETAIL_LIMIT = 10
 
 
 def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
@@ -241,6 +259,14 @@ class MainWindow(QMainWindow):
         self.import_signals.finished.connect(self._on_import_finished)
         self.import_signals.failed.connect(self._on_import_failed)
         self._active_import_tasks: list[ImportTask] = []
+        self.process_signals = TaskSignals(self)
+        self.process_signals.progress.connect(self._on_process_progress)
+        self.process_signals.item_done.connect(self._on_process_item_done)
+        self.process_signals.finished.connect(self._on_process_finished)
+        self.process_signals.failed.connect(self._on_process_failed)
+        self._active_process_tasks: list[ProcessTask] = []
+        self._process_running = False
+        self._process_results: list[ProcessResult] = []
         self.thumbnails = thumbnails if thumbnails is not None else ThumbnailManager(self)
         self.thumbnail_manager = self.thumbnails
         self.thumb_pool = self.thumbnails.thumb_pool
@@ -271,6 +297,10 @@ class MainWindow(QMainWindow):
         self.status_bar.set_zoom(self.grid.cell_width)
 
         self.setCentralWidget(central)
+
+        self.process_dialog = ImageProcessDialog(self)
+        self.image_process_dialog = self.process_dialog
+        self.process_dialog.execute_requested.connect(self._on_process_execute_requested)
 
         self.image_model.rowsInserted.connect(self._on_model_changed)
         self.image_model.rowsRemoved.connect(self._on_model_changed)
@@ -416,7 +446,8 @@ class MainWindow(QMainWindow):
     def _build_process_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(strings.STRINGS["toolbar.process"], parent)
         self._style_menu(menu)
-        self._add_action(menu, "menu.process.settings")
+        action = self._add_action(menu, "menu.process.settings")
+        action.triggered.connect(self._on_process_settings_triggered)
         self.process_menu = menu
         return menu
 
@@ -561,6 +592,144 @@ class MainWindow(QMainWindow):
             reason=candidate.reason,
         )
 
+    # --- process flow (FR-23, AC-39) ---------------------------------------
+
+    def _on_process_settings_triggered(self, *_args: object) -> None:
+        if self.is_list_empty():
+            return
+        self._update_process_scope()
+        self.process_dialog.reposition()
+        self.process_dialog.show()
+        self.process_dialog.raise_()
+        self.process_dialog.activateWindow()
+
+    def _update_process_scope(self) -> None:
+        self.process_dialog.update_scope(self.grid.selected_count(), self.image_model.rowCount())
+
+    def _on_process_execute_requested(self, params: object) -> None:
+        if not isinstance(params, ProcessParams):
+            return
+        self._start_process(params)
+
+    def _start_process(self, params: ProcessParams) -> None:
+        if self._process_running:
+            return
+        uids = self.target_uids()
+        if not uids:
+            return
+        targets: list[ProcessTarget] = []
+        for uid in uids:
+            item = self.image_model.item_for_uid(uid)
+            if item is None:
+                continue
+            previous = item.params
+            targets.append(
+                ProcessTarget(
+                    uid=item.uid,
+                    state_rev=item.state_rev,
+                    source_path=item.source_path,
+                    display_name=item.display_name,
+                    params=previous.copy() if isinstance(previous, ProcessParams) else previous,
+                )
+            )
+        if not targets:
+            return
+        params_snapshot = params.copy() if isinstance(params, ProcessParams) else ProcessParams()
+        self._process_running = True
+        self._process_results = []
+        self.grid.set_running_uids([target.uid for target in targets])
+        self.process_dialog.begin_run(len(targets))
+        self.status_bar.set_progress("process", 0, len(targets))
+        dpr = dpr_bucket(float(self.grid.view.devicePixelRatioF()))
+        task = ProcessTask(
+            targets,
+            params_snapshot.copy(),
+            dpr=dpr,
+            max_edge=self.thumbnails.max_edge,
+            signals=self.process_signals,
+        )
+        self._active_process_tasks.append(task)
+        self.batch_pool.start(task)
+
+    def _on_process_progress(self, done: int, total: int, _phase: str) -> None:
+        self.process_dialog.update_progress(done, total)
+        self.status_bar.set_progress("process", done, total)
+
+    def _on_process_item_done(self, uid: str, state_rev: int, payload: object) -> None:
+        if not isinstance(payload, ProcessResult):
+            return
+        if payload.uid != uid or payload.state_rev != int(state_rev):
+            return
+        item = self.image_model.item_for_uid(uid)
+        if item is None:
+            return
+        if item.state_rev != payload.base_state_rev:
+            self.grid.set_running(uid, False)
+            return
+        if payload.status in (ItemStatus.PROCESSED, ItemStatus.DEGRADED):
+            if payload.image is not None and not payload.image.isNull():
+                self.thumbnails.store_processed(uid, payload.state_rev, payload.image, payload.dpr)
+        applied = self.image_model.apply_process_result(
+            uid,
+            base_state_rev=payload.base_state_rev,
+            status=payload.status,
+            params=payload.params,
+            degraded_steps=payload.degraded_steps,
+            error=payload.error,
+        )
+        self.grid.set_running(uid, False)
+        if applied:
+            self._process_results.append(payload)
+
+    def _on_process_finished(self, result: object) -> None:
+        if self._active_process_tasks:
+            self._active_process_tasks.pop(0)
+        self._process_running = False
+        self.grid.clear_running()
+        self.status_bar.clear_progress()
+        if not isinstance(result, ProcessBatchResult):
+            self.process_dialog.abort_run()
+            return
+        degraded_lines = [
+            format_process_degraded(
+                entry.index, entry.display_name, ", ".join(entry.degraded_steps)
+            )
+            for entry in result.results
+            if entry.status is ItemStatus.DEGRADED
+        ]
+        failed_lines = [
+            format_process_failed(entry.index, entry.display_name, entry.error or "")
+            for entry in result.results
+            if entry.status is ItemStatus.FAILED
+        ]
+        detail_lines = degraded_lines + failed_lines
+        self.process_dialog.finish_run(result.success, result.degraded, result.failed, detail_lines)
+        summary = format_process_summary(result.success, result.degraded, result.failed)
+        if result.failed > 0:
+            level = "error"
+        elif result.degraded > 0:
+            level = "warning"
+        else:
+            level = "success"
+        notice_lines = [summary, *detail_lines[:_PROCESS_DETAIL_LIMIT]]
+        shown_failures = min(
+            len(failed_lines),
+            max(0, _PROCESS_DETAIL_LIMIT - len(degraded_lines[:_PROCESS_DETAIL_LIMIT])),
+        )
+        omitted_failures = result.failed - shown_failures
+        if omitted_failures > 0:
+            notice_lines.append(strings.get("notice.more_failures", n=omitted_failures))
+        self.notice_bar.show_notice("\n".join(notice_lines), level)
+
+    def _on_process_failed(self, message: str) -> None:
+        if self._active_process_tasks:
+            self._active_process_tasks.pop(0)
+        self._process_running = False
+        self.grid.clear_running()
+        self.status_bar.clear_progress()
+        self.process_dialog.abort_run()
+        self.notice_bar.show_notice(message, "error")
+
     # --- menu enable-state rules (FR-19 / §11.3) ---------------------------
 
     def _on_model_changed(self, *_args: object) -> None:
@@ -568,10 +737,12 @@ class MainWindow(QMainWindow):
         self.grid.set_items_count(count)
         self.status_bar.set_total(count)
         self.status_bar.set_selected(self.grid.selected_count())
+        self._update_process_scope()
         self._update_action_states()
 
     def _on_selection_changed(self) -> None:
         self.status_bar.set_selected(self.grid.selected_count())
+        self._update_process_scope()
 
     def _on_order_changed(self) -> None:
         """Keep status-bar totals in sync after an in-memory reorder."""
@@ -613,3 +784,32 @@ class MainWindow(QMainWindow):
 
     def _update_action_states(self) -> None:
         self._apply_list_state(not self.is_list_empty())
+
+    # --- window lifecycle --------------------------------------------------
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        dialog = getattr(self, "process_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.reposition()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        dialog = getattr(self, "process_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.reposition()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        tasks = list(self._active_process_tasks)
+        if tasks:
+            for task in tasks:
+                task.cancel()
+            self.batch_pool.clear()
+            self.batch_pool.waitForDone(2000)
+            self._active_process_tasks.clear()
+        if self._process_running:
+            self._process_running = False
+            self.process_dialog.abort_run()
+            self.grid.clear_running()
+            self.status_bar.clear_progress()
+        super().closeEvent(event)
