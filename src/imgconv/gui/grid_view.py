@@ -17,6 +17,7 @@ Responsive layout follows UI-Spec v1.2 §3.1::
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -33,21 +34,26 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QDrag,
     QFont,
     QFontMetrics,
     QHelpEvent,
+    QIcon,
     QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QLabel,
     QListView,
+    QMenu,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -73,6 +79,9 @@ __all__ = [
     "GridListView",
     "GridView",
     "ThumbnailDelegate",
+    "apply_menu_style",
+    "context_menu_icon",
+    "menu_stylesheet",
 ]
 
 #: Wheel-zoom factor applied once per full wheel notch (ADR-29, FR-25).
@@ -123,6 +132,89 @@ def _font(size: int, weight: int, letter_spacing: float = 0.0) -> QFont:
 def _qcolor(token: str) -> QColor:
     red, green, blue, alpha = theme.parse_color(token)
     return QColor(red, green, blue, alpha)
+
+
+def menu_stylesheet() -> str:
+    """QSS shared by toolbar and grid context menus (UI-Spec §3.3/§4.2)."""
+    return (
+        f"QMenu {{ background-color: {theme.MENU_MATERIAL}; "
+        f"border: 1px solid {theme.SEP}; border-radius: {theme.MENU_RADIUS}px; "
+        f"padding: {theme.MENU_PADDING}px; }}"
+        f"QMenu::item {{ height: {theme.MENU_ITEM_HEIGHT}px; "
+        f"padding: 0px {theme.MENU_ITEM_PADDING_H}px; "
+        f"border-radius: {theme.MENU_ITEM_RADIUS}px; color: {theme.LABEL}; }}"
+        f"QMenu::item:selected {{ background-color: {theme.ACCENT}; "
+        f"color: {theme.LABEL_ON_ACCENT}; }}"
+        f"QMenu::item:pressed {{ background-color: {theme.ACCENT_PRESSED}; "
+        f"color: {theme.LABEL_ON_ACCENT}; }}"
+        f"QMenu::item:disabled {{ color: {theme.LABEL_DISABLED}; "
+        f"background-color: transparent; }}"
+        f"QMenu::item:disabled:selected {{ color: {theme.LABEL_DISABLED}; "
+        f"background-color: transparent; }}"
+        f"QMenu::icon {{ width: {theme.ICON_SIZE_SM}px; "
+        f"height: {theme.ICON_SIZE_SM}px; }}"
+        f"QMenu::separator {{ height: 1px; background-color: {theme.SEP}; "
+        f"margin: {theme.MENU_SEPARATOR_MARGIN_V}px "
+        f"{theme.MENU_SEPARATOR_MARGIN_H}px; }}"
+    )
+
+
+def apply_menu_style(menu: QMenu, *, object_name: str = "appMenu") -> None:
+    """Apply the UI-Spec §3.3 menu surface style to *menu*."""
+    menu.setObjectName(object_name)
+    menu.setMinimumWidth(theme.MENU_MIN_WIDTH)
+    menu.setFont(_font(theme.FONT_BODY_SIZE, theme.FONT_BODY_WEIGHT))
+    menu.setStyleSheet(menu_stylesheet())
+
+
+def _context_icon_pixmap(kind: str, color: str) -> QPixmap:
+    """Draw one 16px grid-context glyph (``remove``/``clear``) in *color*."""
+    size = theme.ICON_SIZE_SM
+    scale = 2
+    pixmap = QPixmap(size * scale, size * scale)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(float(scale))
+    painter = QPainter(pixmap)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(_qcolor(color))
+        pen.setWidthF(float(theme.ICON_STROKE))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == "remove":
+            # Trash can: lid, handle, body and two slats.
+            painter.drawLine(QPointF(3.0, 4.5), QPointF(13.0, 4.5))
+            painter.drawLine(QPointF(6.5, 4.5), QPointF(6.5, 3.0))
+            painter.drawLine(QPointF(6.5, 3.0), QPointF(9.5, 3.0))
+            painter.drawLine(QPointF(9.5, 3.0), QPointF(9.5, 4.5))
+            painter.drawRoundedRect(QRectF(4.5, 4.5, 7.0, 8.5), 1.2, 1.2)
+            painter.drawLine(QPointF(6.7, 6.8), QPointF(6.7, 10.7))
+            painter.drawLine(QPointF(9.3, 6.8), QPointF(9.3, 10.7))
+        else:
+            # Clear list: three list rows plus a small cross.
+            painter.drawLine(QPointF(3.0, 4.0), QPointF(10.0, 4.0))
+            painter.drawLine(QPointF(3.0, 8.0), QPointF(8.0, 8.0))
+            painter.drawLine(QPointF(3.0, 12.0), QPointF(10.0, 12.0))
+            painter.drawLine(QPointF(10.5, 7.0), QPointF(13.5, 10.0))
+            painter.drawLine(QPointF(13.5, 7.0), QPointF(10.5, 10.0))
+    finally:
+        painter.end()
+    return pixmap
+
+
+def context_menu_icon(kind: str) -> QIcon:
+    """Return a theme-coloured QIcon with normal/active/disabled modes."""
+    icon = QIcon()
+    for mode, token in (
+        (QIcon.Mode.Normal, theme.LABEL_2),
+        (QIcon.Mode.Active, theme.LABEL_ON_ACCENT),
+        (QIcon.Mode.Selected, theme.LABEL_ON_ACCENT),
+        (QIcon.Mode.Disabled, theme.LABEL_DISABLED),
+    ):
+        icon.addPixmap(_context_icon_pixmap(kind, token), mode, QIcon.State.Off)
+    return icon
 
 
 def _status_of(item: ImageItem) -> ItemStatus:
@@ -578,6 +670,9 @@ class GridListView(QListView):
     model_changed = Signal(object)
     #: Emitted when the drag source uid set or drop target changes.
     drag_state_changed = Signal()
+    #: Emitted by the grid context menu / Delete key (FR-28, T-GUI-12).
+    remove_selected_requested = Signal()
+    clear_list_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -586,6 +681,9 @@ class GridListView(QListView):
         self._pressed_index = QModelIndex()
         self._drag_source_uids: set[str] = set()
         self._drop_target: DropTarget | None = None
+        self._last_context_menu: QMenu | None = None
+        self._right_press_global: QPoint | None = None
+        self._suppressed_context: tuple[int, int, float] | None = None
         self.setObjectName("gridList")
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setResizeMode(QListView.ResizeMode.Adjust)
@@ -676,15 +774,117 @@ class GridListView(QListView):
             selection.clearSelection()
             selection.clearCurrentIndex()
 
+    # --- context menu / Delete (FR-28, ARCHITECTURE §11.9; T-GUI-12) -------
+
+    @property
+    def last_context_menu(self) -> QMenu | None:
+        """The most recently built grid context menu (kept for inspection)."""
+        return self._last_context_menu
+
+    def _selection_nonempty(self) -> bool:
+        selection = self.selectionModel()
+        return selection is not None and selection.hasSelection()
+
+    def _list_nonempty(self) -> bool:
+        model = self.model()
+        return model is not None and model.rowCount() > 0
+
+    def _prepare_context_selection(self, pos: QPoint) -> None:
+        """Right-click an unselected cell selects only it (FR-28, §11.9)."""
+        selection = self.selectionModel()
+        if selection is None or self.model() is None:
+            return
+        index = self.indexAt(pos)
+        if not index.isValid() or selection.isSelected(index):
+            return
+        selection.setCurrentIndex(
+            index,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+
+    def build_context_menu(self, pos: QPoint | None = None) -> QMenu:
+        """Build the two-item grid context menu with live enabled states."""
+        if pos is not None:
+            self._prepare_context_selection(pos)
+        menu = QMenu(self)
+        apply_menu_style(menu, object_name="gridContextMenu")
+        remove_action = QAction(
+            context_menu_icon("remove"),
+            strings.STRINGS["menu.context.remove_selected"],
+            menu,
+        )
+        remove_action.setObjectName("contextRemoveSelected")
+        remove_action.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+        remove_action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        remove_action.setShortcutVisibleInContextMenu(True)
+        remove_action.setEnabled(self._selection_nonempty())
+        remove_action.triggered.connect(lambda *_args: self.remove_selected_requested.emit())
+        menu.addAction(remove_action)
+        menu.addSeparator()
+        clear_action = QAction(
+            context_menu_icon("clear"),
+            strings.STRINGS["menu.context.clear_list"],
+            menu,
+        )
+        clear_action.setObjectName("contextClearList")
+        clear_action.setEnabled(self._list_nonempty())
+        clear_action.triggered.connect(lambda *_args: self.clear_list_requested.emit())
+        menu.addAction(clear_action)
+        previous = self._last_context_menu
+        self._last_context_menu = menu
+        if previous is not None and previous is not menu:
+            previous.deleteLater()
+        return menu
+
+    def show_context_menu(self, global_pos: QPoint) -> None:
+        """Execute the grid context menu at *global_pos* (modal popup)."""
+        menu = self.build_context_menu()
+        menu.exec(global_pos)
+
+    def _consume_suppressed_context(self, global_pos: QPoint) -> bool:
+        suppressed = self._suppressed_context
+        self._suppressed_context = None
+        if suppressed is None:
+            return False
+        same_pos = (global_pos.x(), global_pos.y()) == suppressed[:2]
+        return same_pos and (time.monotonic() - suppressed[2]) < 0.75
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self._right_press_global = None
+        global_pos = event.globalPos()
+        if self._consume_suppressed_context(global_pos):
+            event.accept()
+            return
+        self._prepare_context_selection(event.pos())
+        self.show_context_menu(global_pos)
+        event.accept()
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.matches(QKeySequence.StandardKey.SelectAll):
             self.select_all()
             event.accept()
             return
+        if event.key() == Qt.Key.Key_Delete:
+            if (
+                self.hasFocus()
+                and QApplication.activeModalWidget() is None
+                and self._selection_nonempty()
+            ):
+                self.remove_selected_requested.emit()
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton and self.selectionModel() is not None:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self._prepare_context_selection(event.position().toPoint())
+            self._right_press_global = event.globalPosition().toPoint()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self.selectionModel() is not None:
+            self._right_press_global = None
             index = self.indexAt(event.position().toPoint())
             if not index.isValid():
                 self._pressed_index = QModelIndex()
@@ -694,6 +894,16 @@ class GridListView(QListView):
                 return
             self._pressed_index = index
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton and self._right_press_global is not None:
+            global_pos = event.globalPosition().toPoint()
+            self._right_press_global = None
+            self._suppressed_context = (global_pos.x(), global_pos.y(), time.monotonic())
+            self.show_context_menu(global_pos)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         index = self.indexAt(event.position().toPoint())
@@ -942,6 +1152,9 @@ class GridView(QWidget):
     selection_changed = Signal()
     #: Emitted with the new logical cell width whenever zoom changes it.
     zoom_changed = Signal(int)
+    #: Context-menu / Delete intents bubbled up to ``MainWindow`` (FR-28).
+    remove_selected_requested = Signal()
+    clear_list_requested = Signal()
 
     def __init__(
         self,
@@ -961,6 +1174,9 @@ class GridView(QWidget):
         self._suppress_model_changed = False
         self._bound_model: ImageListModel | None = None
         self._manager = thumbnails or manager or ThumbnailManager(self)
+        self._blank_right_press_global: QPoint | None = None
+        self._blank_suppressed_context: tuple[int, int, float] | None = None
+        self._empty_context_widgets: tuple[QWidget, ...] = ()
 
         self.delegate = ThumbnailDelegate(self._manager, self)
         self.thumbnail_delegate = self.delegate
@@ -974,6 +1190,9 @@ class GridView(QWidget):
         self.view.model_changed.connect(self._on_view_model_changed)
         self.view.zoom_requested.connect(self._on_zoom_requested)
         self.view.drag_state_changed.connect(self._on_drag_state_changed)
+        self.view.remove_selected_requested.connect(self._on_view_remove_requested)
+        self.view.clear_list_requested.connect(self._on_view_clear_requested)
+        self.setFocusProxy(self.view)
         self._connect_manager(self._manager)
 
         self._layout = QVBoxLayout(self)
@@ -1011,6 +1230,14 @@ class GridView(QWidget):
         self.empty_hint_label.setStyleSheet(f"color: {theme.LABEL_2};")
         self.empty_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self.empty_hint_label, 0, Qt.AlignmentFlag.AlignCenter)
+        self._empty_context_widgets = (
+            self.empty_state,
+            self.empty_icon_label,
+            self.empty_title_label,
+            self.empty_hint_label,
+        )
+        for widget in self._empty_context_widgets:
+            widget.installEventFilter(self)
 
         self._layout.addStretch(1)
         self._layout.addWidget(self.empty_state, 0, Qt.AlignmentFlag.AlignCenter)
@@ -1164,6 +1391,89 @@ class GridView(QWidget):
 
     def _on_selection_changed(self) -> None:
         self.selection_changed.emit()
+
+    def _on_view_remove_requested(self) -> None:
+        self.remove_selected_requested.emit()
+
+    def _on_view_clear_requested(self) -> None:
+        self.clear_list_requested.emit()
+
+    def build_context_menu(self, pos: QPoint | None = None) -> QMenu:
+        """Build the grid context menu (delegates to the inner list view)."""
+        return self.view.build_context_menu(pos)
+
+    @property
+    def last_context_menu(self) -> QMenu | None:
+        return self.view.last_context_menu
+
+    def _consume_blank_suppressed_context(self, global_pos: QPoint) -> bool:
+        suppressed = self._blank_suppressed_context
+        self._blank_suppressed_context = None
+        if suppressed is None:
+            return False
+        same_pos = (global_pos.x(), global_pos.y()) == suppressed[:2]
+        return same_pos and (time.monotonic() - suppressed[2]) < 0.75
+
+    def _show_blank_context_menu(self, global_pos: QPoint) -> None:
+        self.view.show_context_menu(global_pos)
+
+    def _open_blank_context_menu_on_release(self, global_pos: QPoint) -> None:
+        self._blank_right_press_global = None
+        self._blank_suppressed_context = (global_pos.x(), global_pos.y(), time.monotonic())
+        self._show_blank_context_menu(global_pos)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched in self._empty_context_widgets:
+            event_type = event.type()
+            if (
+                event_type == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.RightButton
+            ):
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                self._blank_right_press_global = event.globalPosition().toPoint()
+                event.accept()
+                return True
+            if (
+                event_type == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.RightButton
+                and self._blank_right_press_global is not None
+            ):
+                self._open_blank_context_menu_on_release(event.globalPosition().toPoint())
+                event.accept()
+                return True
+            if event_type == QEvent.Type.ContextMenu:
+                self._blank_right_press_global = None
+                global_pos = event.globalPos()
+                if not self._consume_blank_suppressed_context(global_pos):
+                    self._show_blank_context_menu(global_pos)
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        self._blank_right_press_global = None
+        global_pos = event.globalPos()
+        if not self._consume_blank_suppressed_context(global_pos):
+            self._show_blank_context_menu(global_pos)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self._blank_right_press_global = event.globalPosition().toPoint()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if (
+            event.button() == Qt.MouseButton.RightButton
+            and self._blank_right_press_global is not None
+        ):
+            self._open_blank_context_menu_on_release(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def _on_hover_changed(self, row: int) -> None:
         self.delegate.set_hovered_row(row)
@@ -1371,6 +1681,15 @@ class GridView(QWidget):
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.matches(QKeySequence.StandardKey.SelectAll):
             self.select_all()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Delete:
+            if (
+                (self.hasFocus() or self.view.hasFocus())
+                and QApplication.activeModalWidget() is None
+                and self.selected_count() > 0
+            ):
+                self.remove_selected_requested.emit()
             event.accept()
             return
         super().keyPressEvent(event)

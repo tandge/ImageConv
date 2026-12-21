@@ -41,7 +41,7 @@ from imgconv.gui.dialogs import (
     NoticeBar,
     QtDialogProvider,
 )
-from imgconv.gui.grid_view import GridView
+from imgconv.gui.grid_view import GridView, apply_menu_style
 from imgconv.gui.models import (
     ImageItem,
     ImageListModel,
@@ -300,6 +300,8 @@ class MainWindow(QMainWindow):
             thumbnails=self.thumbnails,
         )
         self.grid.selection_changed.connect(self._on_selection_changed)
+        self.grid.remove_selected_requested.connect(self._on_remove_selected_requested)
+        self.grid.clear_list_requested.connect(self._on_clear_list_requested)
         layout.addWidget(self.grid, 1)
 
         self.notice_bar = NoticeBar(central, auto_hide_ms=notice_auto_hide_ms)
@@ -326,26 +328,7 @@ class MainWindow(QMainWindow):
     # --- toolbar and menus -------------------------------------------------
 
     def _style_menu(self, menu: QMenu) -> None:
-        menu.setObjectName("appMenu")
-        menu.setMinimumWidth(theme.MENU_MIN_WIDTH)
-        menu.setFont(_font(theme.FONT_BODY_SIZE, theme.FONT_BODY_WEIGHT))
-        menu.setStyleSheet(
-            f"QMenu {{ background-color: {theme.MENU_MATERIAL}; "
-            f"border: 1px solid {theme.SEP}; border-radius: {theme.MENU_RADIUS}px; "
-            f"padding: {theme.MENU_PADDING}px; }}"
-            f"QMenu::item {{ height: {theme.MENU_ITEM_HEIGHT}px; "
-            f"padding: 0px {theme.MENU_ITEM_PADDING_H}px; "
-            f"border-radius: {theme.MENU_ITEM_RADIUS}px; color: {theme.LABEL}; }}"
-            f"QMenu::item:selected {{ background-color: {theme.ACCENT}; "
-            f"color: {theme.LABEL_ON_ACCENT}; }}"
-            f"QMenu::item:pressed {{ background-color: {theme.ACCENT_PRESSED}; "
-            f"color: {theme.LABEL_ON_ACCENT}; }}"
-            f"QMenu::item:disabled {{ color: {theme.LABEL_DISABLED}; "
-            f"background-color: transparent; }}"
-            f"QMenu::separator {{ height: 1px; background-color: {theme.SEP}; "
-            f"margin: {theme.MENU_SEPARATOR_MARGIN_V}px "
-            f"{theme.MENU_SEPARATOR_MARGIN_H}px; }}"
-        )
+        apply_menu_style(menu)
 
     def _add_action(self, menu: QMenu, key: str) -> QAction:
         action = QAction(strings.STRINGS[key], menu)
@@ -821,6 +804,58 @@ class MainWindow(QMainWindow):
             text = strings.get("restore.selected_done", n=restored)
         self.notice_bar.show_notice(text, "success")
         return restored
+
+    # --- remove / clear flow (FR-28, AC-44; ARCHITECTURE §10.11) -----------
+
+    def _on_remove_selected_requested(self, *_args: object) -> None:
+        self.remove_selected()
+
+    def _on_clear_list_requested(self, *_args: object) -> None:
+        self.clear_list()
+
+    def remove_selected(self) -> int:
+        """Remove the selected rows from the session list (FR-28)."""
+        uids = self.grid.selected_uids()
+        if not uids:
+            return 0
+        return self._remove_session_items(uids, clear_all=False)
+
+    def clear_list(self) -> int:
+        """Remove every row from the session list (FR-28)."""
+        if self.is_list_empty():
+            return 0
+        return self._remove_session_items(self.image_model.uids(), clear_all=True)
+
+    def _remove_session_items(self, uids: list[str], *, clear_all: bool) -> int:
+        known = set(self.image_model.uids())
+        targets = [uid for uid in uids if uid in known]
+        if not targets:
+            return 0
+        removed_set = set(targets)
+        for uid in targets:
+            self.thumbnails.clear_uid(uid)
+            self.grid.set_running(uid, False)
+        if clear_all:
+            removed = self.image_model.clear_list()
+        else:
+            removed = self.image_model.remove_uids(targets)
+        if removed <= 0:
+            return 0
+        self.grid.clear_selection()
+        if clear_all:
+            self.grid.clear_running()
+        if self._process_results:
+            kept = [entry for entry in self._process_results if entry.uid not in removed_set]
+            if len(kept) != len(self._process_results):
+                self._process_results = kept
+                self._process_discarded = True
+        self._on_model_changed()
+        if clear_all:
+            text = strings.STRINGS["clear.done"]
+        else:
+            text = strings.get("remove.done", n=removed)
+        self.notice_bar.show_notice(text, "info")
+        return removed
 
     # --- export flow (FR-21/FR-22, AC-37/AC-38; ARCHITECTURE §10.9) -------
 
