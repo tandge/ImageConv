@@ -1002,7 +1002,7 @@ def test_process_task_pixels_match_core_and_cli_for_same_options(
             source_path=src,
             display_name=src.name,
         )
-        task = ProcessTask([target], params, dpr=1.0, max_edge=2000)
+        task = ProcessTask([target], params, dpr=1.0, max_edge=4000)
         items, batch = _run_task_sync(task)
         assert seen_opts[-1] == opts_from_params(params), index
         assert len(items) == 1
@@ -1031,7 +1031,7 @@ def test_process_task_pixels_match_core_and_cli_for_same_options(
     # Transparency is composited onto white before conversion.
     transparent = make_transparent_png(size=(64, 64))
     target = ProcessTarget("uid-alpha", 0, transparent, transparent.name)
-    task = ProcessTask([target], ProcessParams(), dpr=1.0, max_edge=2000)
+    task = ProcessTask([target], ProcessParams(), dpr=1.0, max_edge=4000)
     items, _batch = _run_task_sync(task)
     image = items[0].image
     assert image is not None and not image.isNull()
@@ -1043,7 +1043,7 @@ def test_process_task_pixels_match_core_and_cli_for_same_options(
     # CLI/core output saved through convert_one has identical pixels.
     cli_params = ProcessParams(orient="90", brightness=20, contrast=-10, grayscale=True)
     target = ProcessTarget("uid-cli", 0, src, src.name)
-    task = ProcessTask([target], cli_params, dpr=1.0, max_edge=2000)
+    task = ProcessTask([target], cli_params, dpr=1.0, max_edge=4000)
     items, _batch = _run_task_sync(task)
     cli_dst = tmp_path / "cli_output.png"
     record = converter.convert_one(src, cli_dst, "PNG", opts_from_params(cli_params))
@@ -1094,7 +1094,7 @@ def test_process_task_cancel_event_and_failure_isolation(tmp_path):
             ProcessTarget("uid-good", 0, valid, valid.name),
         ],
         ProcessParams(contrast=10),
-        max_edge=2000,
+        max_edge=4000,
     )
     items, batch = _run_task_sync(task)
     assert [item.uid for item in items] == ["uid-bad", "uid-good"]
