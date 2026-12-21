@@ -52,7 +52,10 @@ def test_cli_defaults_and_overrides(tmp_path, monkeypatch):
         return _ok()
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    assert build_notika.main(["--output-dir", str(tmp_path / "out"), "--jobs", "3"]) == 0
+    assert (
+        build_notika.main(["--target", "cli", "--output-dir", str(tmp_path / "out"), "--jobs", "3"])
+        == 0
+    )
     assert (tmp_path / "out" / "imgconv" / "imgconv.exe").is_file()
     cmd = captured["cmd"]
     assert cmd[:3] == [sys.executable, "-m", "nuitka"]
@@ -366,7 +369,10 @@ def test_main_prepares_macos_dylib_alias_before_nuitka(tmp_path, monkeypatch):
         return _ok()
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    assert build_notika.main(["--output-dir", str(tmp_path / "out"), "--jobs", "2"]) == 0
+    assert (
+        build_notika.main(["--target", "cli", "--output-dir", str(tmp_path / "out"), "--jobs", "2"])
+        == 0
+    )
     assert alias_state == {"exists": True}
 
 
@@ -595,5 +601,8 @@ def test_main_with_smoke_runs_build_then_smoke(tmp_path, monkeypatch):
     )
     smoked: list[Path] = []
     monkeypatch.setattr(build_notika, "run_smoke", lambda app, model_dir=None: smoked.append(app))
-    assert build_notika.main(["--output-dir", str(tmp_path), "--clean", "--smoke"]) == 0
+    assert (
+        build_notika.main(["--target", "cli", "--output-dir", str(tmp_path), "--clean", "--smoke"])
+        == 0
+    )
     assert smoked == [tmp_path / "imgconv"]

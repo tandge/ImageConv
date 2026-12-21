@@ -19,8 +19,26 @@ r"""ImageConv Nuitka onedir 构建与冒烟脚本(T-030, FR-18, ADR-24, AC-33/34
 - ``--smoke`` 将产物拷贝至无 Python/venv 的干净目录, 实测 ``--version`` /
   ``--help`` / PNG→JPG / ``-f pdf --ocr --ocr-model-dir`` 双层 PDF。
 
+T-GUI-10 (FR-27, AC-43, ADR-33): ``--target`` 默认 ``all``, 同时产出 CLI
+``dist/imgconv/`` 与 GUI ``dist/imgconv-gui/``(Windows 含 ``imgconv-gui.exe``),
+支持 ``--target cli|gui``：
+
+- GUI 采用 ``--standalone --enable-plugin=pyside6
+  --include-qt-plugins=platforms,imageformats``(确保 offscreen 平台插件),
+  入口 ``src/imgconv/gui/app.py``, 仅使用 QtCore/QtGui/QtWidgets;
+- 保留 onnxruntime/cv2/imgconv 显式包含、``--noinclude-data-files=*.onnx``
+  与 paddle/paddleocr 排除, 构建后严禁内嵌模型文件(AC-43);
+- Windows ``--windows-icon-from-ico=resources/ico/icon.ico``、macOS
+  ``--macos-app-icon=resources/icns/icon.icns``; 构建后仅复制
+  ``resources/png/`` 的 16/32/48/64/128/256 六档 PNG 到
+  ``dist/imgconv-gui/resources/png/``(不复制 512/1024);
+- GUI 冒烟: 复制到无 Python 临时目录, ``QT_QPA_PLATFORM=offscreen`` 执行
+  ``imgconv-gui --smoke-test``, 断言退出 0、无内嵌模型、六档 PNG、运行时
+  依赖清单含 PySide6 且不含 paddlepaddle/paddleocr。
+
 用法:
-    python build_notika.py [--clean] [--smoke] [--output-dir DIR] [--jobs N]
+    python build_notika.py [--target all|cli|gui] [--clean] [--smoke]
+                           [--output-dir DIR] [--jobs N]
 """
 
 from __future__ import annotations
@@ -40,10 +58,24 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent
 SRC_DIR = REPO_ROOT / "src"
 ENTRY_POINT = SRC_DIR / "imgconv" / "cli" / "main.py"
+GUI_ENTRY_POINT = SRC_DIR / "imgconv" / "gui" / "app.py"
 MACOS_USER_PLUGIN = REPO_ROOT / "nuitka_macos_plugin.py"
 APP_NAME = "imgconv"
+GUI_APP_NAME = "imgconv-gui"
 MODEL_SUFFIXES = (".onnx", ".pdmodel", ".pdiparams")
 REQUIRED_MODEL_FILES = ("det.onnx", "cls.onnx", "rec.onnx", "dict.txt")
+BUILD_TARGETS = ("all", "cli", "gui")
+GUI_ICON_SIZES = (16, 32, 48, 64, 128, 256)
+WINDOWS_ICON_RELPATH = "resources/ico/icon.ico"
+MACOS_ICON_RELPATH = "resources/icns/icon.icns"
+GUI_RESOURCE_PNG_RELPATH = Path("resources") / "png"
+QT_CONF_FILENAME = "qt.conf"
+QT_CONF_CONTENT = "[Paths]\nPlugins = PySide6/qt-plugins\n"
+GUI_ZIP_LIMIT_MB = 350
+GUI_EXTRACTED_LIMIT_MB = 650
+GUI_ZIP_LIMIT_BYTES = GUI_ZIP_LIMIT_MB * 1024 * 1024
+GUI_EXTRACTED_LIMIT_BYTES = GUI_EXTRACTED_LIMIT_MB * 1024 * 1024
+_FORBIDDEN_RUNTIME_DEPS = ("paddlepaddle", "paddleocr")
 
 # 仅导入 imgconv/__init__.py 中的单一版权常量(零第三方依赖)
 sys.path.insert(0, str(SRC_DIR))
@@ -51,21 +83,38 @@ from imgconv import COPYRIGHT_NOTICE  # noqa: E402
 
 __all__ = [
     "APP_NAME",
+    "BUILD_TARGETS",
     "ENTRY_POINT",
+    "GUI_APP_NAME",
+    "GUI_ENTRY_POINT",
+    "GUI_EXTRACTED_LIMIT_MB",
+    "GUI_ICON_SIZES",
+    "GUI_ZIP_LIMIT_MB",
+    "MACOS_USER_PLUGIN",
+    "QT_CONF_CONTENT",
+    "QT_CONF_FILENAME",
     "REPO_ROOT",
     "BuildError",
+    "build_gui_nuitka_command",
     "build_nuitka_command",
+    "check_gui_size_limits",
     "check_nuitka",
     "check_python_version",
     "clean_artifacts",
+    "copy_gui_icon_resources",
     "detect_c_compiler",
     "detect_msvc_version",
     "ensure_macos_onnxruntime_dylib_aliases",
     "find_embedded_models",
     "find_local_model_dir",
     "main",
+    "missing_gui_icon_resources",
+    "run_gui_smoke",
     "run_smoke",
-    "MACOS_USER_PLUGIN",
+    "runtime_dependencies",
+    "validate_gui_bundle",
+    "validate_runtime_dependencies",
+    "write_gui_qt_conf",
 ]
 
 
@@ -248,6 +297,57 @@ def build_nuitka_command(
     return cmd
 
 
+def build_gui_nuitka_command(
+    output_dir: Path,
+    jobs: int,
+    compiler: str,
+    entry_point: Path = GUI_ENTRY_POINT,
+    msvc_version: str | None = None,
+) -> list[str]:
+    """组装 GUI Nuitka CLI(standalone onedir + pyside6 插件 + Qt 平台插件)。"""
+    cmd = [
+        sys.executable,
+        "-m",
+        "nuitka",
+        "--standalone",
+        f"--output-dir={output_dir}",
+        f"--output-filename={GUI_APP_NAME}",
+        f"--jobs={jobs}",
+        "--assume-yes-for-downloads",
+        "--enable-plugin=pyside6",
+        # platforms 包含 offscreen 平台插件(无显示冒烟必需), imageformats 保留
+        # qico/qpng 等运行时图标/图片格式插件; 其余 Qt 模块按实际导入自动裁剪。
+        "--include-qt-plugins=platforms,imageformats",
+        "--include-package=imgconv",
+        "--include-package=onnxruntime",
+        "--include-package-data=onnxruntime",
+        # onnxruntime 自带 datasets/*.onnx 为测试样例, 不属于运行时库,
+        # 显式排除以严守 AC-43 零内嵌模型红线。
+        "--noinclude-data-files=*.onnx",
+        "--include-package=cv2",
+        "--nofollow-import-to=paddle",
+        "--nofollow-import-to=paddleocr",
+        "--nofollow-import-to=unittest",
+    ]
+    if sys.platform == "win32":
+        cmd.append(f"--windows-icon-from-ico={WINDOWS_ICON_RELPATH}")
+        cmd.append("--windows-console-mode=disable")
+    elif sys.platform == "darwin":
+        cmd.append(f"--macos-app-icon={MACOS_ICON_RELPATH}")
+    if sys.platform == "win32" and compiler == "gcc":
+        cmd.append("--mingw64")
+    elif sys.platform == "win32" and compiler == "msvc":
+        version = msvc_version or detect_msvc_version()
+        if version:
+            cmd.append(f"--msvc={version}")
+    if sys.platform == "win32":
+        cmd.append("--force-dll-dependency-cache-update")
+    if sys.platform == "darwin":
+        cmd.append(f"--user-plugin={MACOS_USER_PLUGIN}")
+    cmd.append(str(entry_point))
+    return cmd
+
+
 _MACHO_MAGIC_64_LE = 0xFEEDFACF
 _LC_ID_DYLIB = 0x0D
 
@@ -321,8 +421,21 @@ def ensure_macos_onnxruntime_dylib_aliases(capi_dir: Path) -> list[Path]:
     return created
 
 
-# Nuitka standalone 的 .dist 目录默认按入口脚本名(main.dist)或 output-filename 命名
+# Nuitka standalone 的 .dist 目录默认按入口脚本名(main.dist/app.dist)或 output-filename 命名
 _DIST_DIR_NAMES = (f"{APP_NAME}.dist", f"{ENTRY_POINT.stem}.dist")
+_GUI_DIST_DIR_NAMES = (f"{GUI_APP_NAME}.dist", f"{GUI_ENTRY_POINT.stem}.dist")
+
+
+def _product_names() -> tuple[str, ...]:
+    return (APP_NAME, GUI_APP_NAME)
+
+
+def _all_dist_dir_names() -> tuple[str, ...]:
+    return (*_DIST_DIR_NAMES, *_GUI_DIST_DIR_NAMES)
+
+
+def _dist_dir_names_for(target: str) -> tuple[str, ...]:
+    return _GUI_DIST_DIR_NAMES if target == "gui" else _DIST_DIR_NAMES
 
 
 def _artifact_path(output_dir: Path, name: str) -> Path:
@@ -331,7 +444,7 @@ def _artifact_path(output_dir: Path, name: str) -> Path:
     if root == Path(root.anchor):
         raise BuildError(f"拒绝将文件系统根目录作为构建输出目录: {root}")
     target = (root / name).resolve()
-    if target.parent != root or target.name not in (APP_NAME, *_DIST_DIR_NAMES):
+    if target.parent != root or target.name not in (*_product_names(), *_all_dist_dir_names()):
         raise BuildError(f"非法的产物清理路径: {target}")
     return target
 
@@ -348,8 +461,8 @@ def _retry_os(func, *args, attempts: int = 5, delay: float = 1.0):
 
 
 def clean_artifacts(output_dir: Path) -> None:
-    """``--clean``: 构建前安全删除旧的 ``imgconv/`` 与 Nuitka 原始 ``*.dist/``。"""
-    for name in (APP_NAME, *_DIST_DIR_NAMES):
+    """``--clean``: 构建前安全删除旧的 CLI/GUI 产物与 Nuitka 原始 ``*.dist/``。"""
+    for name in (*_product_names(), *_all_dist_dir_names()):
         target = _artifact_path(output_dir, name)
         if target.is_symlink() or target.is_file():
             target.unlink()
@@ -358,12 +471,207 @@ def clean_artifacts(output_dir: Path) -> None:
 
 
 def find_embedded_models(app_dir: Path) -> list[Path]:
-    """扫描产物目录, 返回所有违规内嵌的模型文件(AC-34)。"""
+    """扫描产物目录, 返回所有违规内嵌的模型文件(AC-34/AC-43)。"""
     return sorted(
         path
         for path in app_dir.rglob("*")
         if path.is_file() and path.suffix.lower() in MODEL_SUFFIXES
     )
+
+
+def _icon_candidates(directory: Path, size: int) -> tuple[Path, Path]:
+    """16~256 六档图标候选名: 仓库现有 ``icon_16x16.png`` 与简写 ``icon_16.png``。"""
+    return (directory / f"icon_{size}x{size}.png", directory / f"icon_{size}.png")
+
+
+def gui_icon_source_paths(png_dir: Path | None = None) -> list[Path]:
+    """返回待复制的 16~256 六档 PNG 源路径(缺任一档给出清晰错误)。"""
+    directory = Path(png_dir) if png_dir is not None else REPO_ROOT / GUI_RESOURCE_PNG_RELPATH
+    paths: list[Path] = []
+    missing: list[str] = []
+    for size in GUI_ICON_SIZES:
+        match = next(
+            (
+                candidate
+                for candidate in _icon_candidates(directory, size)
+                if candidate.is_file() and candidate.stat().st_size > 0
+            ),
+            None,
+        )
+        if match is None:
+            missing.append(f"icon_{size}x{size}.png")
+        else:
+            paths.append(match)
+    if missing:
+        raise BuildError(
+            "缺少 GUI 图标资源(16~256 六档 PNG): " + ", ".join(missing) + f" (目录: {directory})"
+        )
+    return paths
+
+
+def missing_gui_icon_resources(app_dir: Path, png_dir: Path | None = None) -> list[str]:
+    """检查产物 ``resources/png/`` 中缺失的六个图标档位(空列表表示齐备)。"""
+    directory = Path(png_dir) if png_dir is not None else Path(app_dir) / GUI_RESOURCE_PNG_RELPATH
+    missing: list[str] = []
+    for size in GUI_ICON_SIZES:
+        if not any(
+            candidate.is_file() and candidate.stat().st_size > 0
+            for candidate in _icon_candidates(directory, size)
+        ):
+            missing.append(f"icon_{size}x{size}.png")
+    return missing
+
+
+def copy_gui_icon_resources(app_dir: Path, png_dir: Path | None = None) -> list[Path]:
+    """仅将 16~256 六档 PNG 复制到 ``<app_dir>/resources/png/``(不复制 512/1024)。"""
+    sources = gui_icon_source_paths(png_dir)
+    destination = Path(app_dir) / GUI_RESOURCE_PNG_RELPATH
+    destination.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for source in sources:
+        target = destination / source.name
+        shutil.copy2(source, target)
+        copied.append(target)
+    return copied
+
+
+def write_gui_qt_conf(app_dir: Path) -> Path:
+    """写入 onedir 级 ``qt.conf`` 指向内置 Qt 插件目录(PySide6 6.12 兼容)。
+
+    Nuitka 2.8.x 为 ``PySide6.QtCore`` 生成的 postLoad 代码在多阶段扩展模块
+    exec 之前执行并吞掉异常, 导致插件目录未被设置; Qt 读取 exe 同级
+    ``qt.conf`` 后仍可在无环境变量时找到 ``platforms``(含 offscreen)插件。
+    """
+    path = Path(app_dir) / QT_CONF_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(QT_CONF_CONTENT, encoding="utf-8", newline="\n")
+    return path
+
+
+def _project_dependencies_block(text: str) -> str:
+    project = re.search(r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)", text)
+    if project is None:
+        raise BuildError("pyproject.toml 缺少 [project] 段")
+    body = project.group(1)
+    dependencies = re.search(r"(?m)^dependencies\s*=\s*\[", body)
+    if dependencies is None:
+        raise BuildError("pyproject.toml 缺少 [project].dependencies 运行时依赖清单")
+    # 手动配对列表闭括号, 跳过引号内与 extras 中的方括号(如 paddleocr[all])。
+    start = dependencies.end()
+    quote: str | None = None
+    escaped = False
+    depth = 1
+    for index in range(start, len(body)):
+        char = body[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in "\"'":
+            quote = char
+        elif char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+            if depth == 0:
+                return body[start:index]
+    raise BuildError("pyproject.toml [project].dependencies 缺少闭合的 ]")
+
+
+def runtime_dependencies(pyproject: Path | None = None) -> list[str]:
+    """读取 ``[project].dependencies`` 运行时依赖清单(仅标准库, 兼容 Python 3.10)。"""
+    path = Path(pyproject) if pyproject is not None else REPO_ROOT / "pyproject.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BuildError(f"无法读取运行时依赖清单 {path}: {exc}") from exc
+    body = _project_dependencies_block(text)
+    return [double or single for double, single in re.findall(r'"([^"]+)"|\'([^\']+)\'', body)]
+
+
+def _dependency_name(spec: str) -> str:
+    name = re.split(r"[<>=!~\s;\[\]]", spec.strip(), maxsplit=1)[0]
+    return name.lower().replace("_", "-")
+
+
+def validate_runtime_dependencies(pyproject: Path | None = None) -> list[str]:
+    """AC-43: 运行时依赖清单须含 PySide6 且不含 paddlepaddle/paddleocr。"""
+    dependencies = runtime_dependencies(pyproject)
+    names = [_dependency_name(spec) for spec in dependencies]
+    if "pyside6" not in names:
+        raise BuildError("运行时依赖清单缺少 PySide6(AC-43)")
+    forbidden = [
+        spec
+        for spec, name in zip(dependencies, names)
+        if name in _FORBIDDEN_RUNTIME_DEPS or name.startswith(("paddlepaddle", "paddleocr"))
+    ]
+    if forbidden:
+        raise BuildError(
+            "运行时依赖清单不得包含 paddlepaddle/paddleocr(AC-43): " + ", ".join(forbidden)
+        )
+    return dependencies
+
+
+def validate_gui_bundle(app_dir: Path, pyproject: Path | None = None) -> None:
+    """校验 GUI onedir: 无内嵌模型、六档 PNG 图标齐备、运行时依赖清单合规。"""
+    app = Path(app_dir)
+    if not app.is_dir():
+        raise BuildError(f"GUI 产物目录不存在: {app}")
+    leaked = find_embedded_models(app)
+    if leaked:
+        raise BuildError(
+            "禁止内嵌 OCR 模型文件(AC-43), GUI 产物目录中发现:\n"
+            + "\n".join(f"  - {p.relative_to(app)}" for p in leaked)
+        )
+    missing = missing_gui_icon_resources(app)
+    if missing:
+        raise BuildError(
+            "GUI 产物缺少运行时图标资源(resources/png 16~256 六档): " + ", ".join(missing)
+        )
+    if not (app / QT_CONF_FILENAME).is_file():
+        raise BuildError(
+            f"GUI 产物缺少 Qt 插件配置 {QT_CONF_FILENAME}"
+            "(PySide6 6.12 兼容所需, 应指向 PySide6/qt-plugins)"
+        )
+    validate_runtime_dependencies(pyproject)
+
+
+def _path_size_bytes(path: Path) -> int:
+    path = Path(path)
+    if path.is_file():
+        return path.stat().st_size
+    if path.is_dir():
+        return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    raise BuildError(f"路径不存在: {path}")
+
+
+def check_gui_size_limits(app_dir: Path, zip_path: Path | None = None) -> tuple[int, int | None]:
+    """体积预算: GUI zip ≤350 MB、解压目录 ≤650 MB(§9, AC-43)。"""
+    app = Path(app_dir)
+    if not app.is_dir():
+        raise BuildError(f"GUI 产物目录不存在: {app}")
+    extracted = _path_size_bytes(app)
+    if extracted > GUI_EXTRACTED_LIMIT_BYTES:
+        raise BuildError(
+            f"GUI 产物解压体积 {extracted / (1024 * 1024):.1f} MB 超过预算 "
+            f"{GUI_EXTRACTED_LIMIT_MB} MB(§9, 请先裁剪未用 Qt 模块/插件与 Nuitka 包)"
+        )
+    zip_size: int | None = None
+    if zip_path is not None:
+        archive = Path(zip_path)
+        if not archive.is_file():
+            raise BuildError(f"GUI 压缩包不存在: {archive}")
+        zip_size = archive.stat().st_size
+        if zip_size > GUI_ZIP_LIMIT_BYTES:
+            raise BuildError(
+                f"GUI 压缩包体积 {zip_size / (1024 * 1024):.1f} MB 超过预算 "
+                f"{GUI_ZIP_LIMIT_MB} MB(§9, 请先裁剪未用 Qt 模块/插件与 Nuitka 包)"
+            )
+    return extracted, zip_size
 
 
 def find_local_model_dir(explicit: Path | None = None) -> Path | None:
@@ -552,16 +860,61 @@ def run_smoke(app_dir: Path, model_dir: Path | None = None) -> None:
             raise BuildError("冒烟 --ocr 产物不是合法的双层 PDF(缺少 %PDF- 头或 3 Tr 不可见文字层)")
 
 
+def _gui_exe_name() -> str:
+    return f"{GUI_APP_NAME}.exe" if sys.platform == "win32" else GUI_APP_NAME
+
+
+def run_gui_smoke(app_dir: Path) -> None:
+    """AC-43: GUI 产物拷至无 Python 干净目录, offscreen 运行 ``--smoke-test``。"""
+    app = Path(app_dir)
+    if not app.is_dir():
+        raise BuildError(f"GUI 冒烟失败: 产物目录不存在 {app}")
+    exe_name = _gui_exe_name()
+    if not (app / exe_name).is_file():
+        raise BuildError(f"GUI 冒烟失败: 未找到可执行文件 {app / exe_name}")
+    validate_gui_bundle(app)
+
+    with tempfile.TemporaryDirectory(prefix="imgconv_gui_nuitka_smoke_") as tmp:
+        work = Path(tmp)
+        clean_app = work / "clean_app"
+        shutil.copytree(app, clean_app)
+        exe = clean_app / exe_name
+        if not exe.is_file():
+            raise BuildError(f"GUI 冒烟失败: 干净目录中未找到可执行文件 {exe}")
+        env = _clean_runtime_env()
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        try:
+            completed = _run_exe(exe, ["--smoke-test"], env, work)
+        except subprocess.TimeoutExpired as exc:
+            raise BuildError(f"GUI 冒烟超时(限时 {exc.timeout}s): {exe}") from exc
+        if completed.returncode != 0:
+            raise BuildError(
+                f"GUI 冒烟失败(exit={completed.returncode}):\n"
+                f"{completed.stdout}\n{completed.stderr}"
+            )
+        # 注: QApplication.windowIcon() 非空断言由 app.py --smoke-test 在
+        # T-GUI-13/T-GUI-11 收口(资源缺失时仅告警不失败); 本阶段校验六档
+        # PNG 资源存在并保证无内嵌模型/依赖清单合规。
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="ImageConv Nuitka onedir 构建与冒烟(T-030)")
+    parser = argparse.ArgumentParser(
+        description="ImageConv Nuitka onedir 构建与冒烟(T-030/T-GUI-10)"
+    )
+    parser.add_argument(
+        "--target",
+        choices=BUILD_TARGETS,
+        default="all",
+        help="构建目标: all(默认, CLI+GUI) / cli / gui",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=REPO_ROOT / "dist",
-        help="产物输出根目录(默认: 仓库根目录 dist/, 最终产物为 <DIR>/imgconv/)",
+        help="产物输出根目录(默认: 仓库根目录 dist/, 产物为 <DIR>/imgconv/ 与 <DIR>/imgconv-gui/)",
     )
     parser.add_argument(
-        "--clean", action="store_true", help="构建前清理旧的 imgconv/ 与 imgconv.dist/"
+        "--clean", action="store_true", help="构建前清理旧的 CLI/GUI 产物与 *.dist/"
     )
     parser.add_argument("--smoke", action="store_true", help="构建完成后执行无 Python 干净目录冒烟")
     parser.add_argument(
@@ -608,6 +961,71 @@ def _nuitka_env() -> dict[str, str]:
     return env
 
 
+def _selected_targets(target: str) -> tuple[str, ...]:
+    return ("cli", "gui") if target == "all" else (target,)
+
+
+def _build_target(
+    target: str,
+    output_dir: Path,
+    jobs: int,
+    compiler: str,
+    msvc_version: str | None,
+) -> Path:
+    """构建单个目标并整理为 ``imgconv/`` 或 ``imgconv-gui/``。"""
+    if target == "cli":
+        command = build_nuitka_command(output_dir, jobs, compiler, msvc_version=msvc_version)
+        product = APP_NAME
+    else:
+        command = build_gui_nuitka_command(output_dir, jobs, compiler, msvc_version=msvc_version)
+        product = GUI_APP_NAME
+    env = _nuitka_env()
+    compiler_label = f"{compiler} ({msvc_version})" if msvc_version else compiler
+    print(
+        f"[build] target={target} 编译器: {compiler_label} | jobs: {jobs} | "
+        f"输出: {output_dir / product}"
+    )
+    started = time.perf_counter()
+    completed = subprocess.run(command, cwd=REPO_ROOT, env=env)
+    if completed.returncode != 0:
+        raise BuildError(f"Nuitka 编译失败(target={target}, 退出码 {completed.returncode})")
+
+    # Nuitka standalone 产出 <output_dir>/main.dist 或 app.dist, 整理为目标目录
+    dist_dir = next(
+        (output_dir / name for name in _dist_dir_names_for(target) if (output_dir / name).is_dir()),
+        None,
+    )
+    final_dir = output_dir / product
+    if dist_dir is not None and dist_dir.resolve() != final_dir.resolve():
+        if final_dir.exists():
+            _retry_os(shutil.rmtree, final_dir)
+        _retry_os(shutil.move, str(dist_dir), str(final_dir))
+    if not final_dir.is_dir():
+        raise BuildError(f"Nuitka 未生成预期的产物目录: {final_dir}")
+
+    if target == "gui":
+        copy_gui_icon_resources(final_dir)
+        write_gui_qt_conf(final_dir)
+        missing_icons = missing_gui_icon_resources(final_dir)
+        if missing_icons:
+            raise BuildError(
+                "GUI 产物缺少运行时图标资源(resources/png 16~256 六档): " + ", ".join(missing_icons)
+            )
+    leaked = find_embedded_models(final_dir)
+    if leaked:
+        raise BuildError(
+            "禁止内嵌 OCR 模型文件(AC-34/AC-43), 产物目录中发现:\n"
+            + "\n".join(f"  - {p.relative_to(final_dir)}" for p in leaked)
+        )
+    if target == "gui":
+        validate_runtime_dependencies()
+        check_gui_size_limits(final_dir)
+    elapsed = time.perf_counter() - started
+    size_mb = sum(p.stat().st_size for p in final_dir.rglob("*") if p.is_file()) / (1024 * 1024)
+    print(f"[done] 构建完成: {final_dir} | 耗时 {elapsed:.1f}s | 未压缩体积 {size_mb:.1f} MB")
+    return final_dir
+
+
 def main(argv: list[str] | None = None) -> int:
     _reconfigure_stdio()
     args = build_parser().parse_args(argv)
@@ -620,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
         if args.clean:
             clean_artifacts(output_dir)
-            print(f"[clean] 已清理旧产物: {output_dir / APP_NAME}")
+            print(f"[clean] 已清理旧产物: {output_dir}")
 
         jobs = args.jobs or int(os.environ.get("IMGCONV_NUITKA_JOBS") or (os.cpu_count() or 4))
         if jobs < 1:
@@ -630,42 +1048,22 @@ def main(argv: list[str] | None = None) -> int:
             if capi_dir is not None:
                 for alias in ensure_macos_onnxruntime_dylib_aliases(capi_dir):
                     print(f"[prepare] 已创建 onnxruntime dylib 别名: {alias}")
-        command = build_nuitka_command(output_dir, jobs, compiler, msvc_version=msvc_version)
-        env = _nuitka_env()
-        compiler_label = f"{compiler} ({msvc_version})" if msvc_version else compiler
-        print(f"[build] 编译器: {compiler_label} | jobs: {jobs} | 输出: {output_dir / APP_NAME}")
-        started = time.perf_counter()
-        completed = subprocess.run(command, cwd=REPO_ROOT, env=env)
-        if completed.returncode != 0:
-            raise BuildError(f"Nuitka 编译失败(退出码 {completed.returncode})")
-
-        # Nuitka standalone 产出 <output_dir>/main.dist(或 imgconv.dist), 整理为 imgconv/
-        dist_dir = next(
-            (output_dir / name for name in _DIST_DIR_NAMES if (output_dir / name).is_dir()),
-            None,
-        )
-        final_dir = output_dir / APP_NAME
-        if dist_dir is not None and dist_dir.resolve() != final_dir.resolve():
-            if final_dir.exists():
-                _retry_os(shutil.rmtree, final_dir)
-            _retry_os(shutil.move, str(dist_dir), str(final_dir))
-        if not final_dir.is_dir():
-            raise BuildError(f"Nuitka 未生成预期的产物目录: {final_dir}")
-
-        leaked = find_embedded_models(final_dir)
-        if leaked:
-            raise BuildError(
-                "禁止内嵌 OCR 模型文件(AC-34), 产物目录中发现:\n"
-                + "\n".join(f"  - {p.relative_to(final_dir)}" for p in leaked)
-            )
-        elapsed = time.perf_counter() - started
-        size_mb = sum(p.stat().st_size for p in final_dir.rglob("*") if p.is_file()) / (1024 * 1024)
-        print(f"[done] 构建完成: {final_dir} | 耗时 {elapsed:.1f}s | 未压缩体积 {size_mb:.1f} MB")
-
-        if args.smoke:
-            smoke_started = time.perf_counter()
-            run_smoke(final_dir, args.model_dir)
-            print(f"[smoke] 干净目录冒烟全部通过(耗时 {time.perf_counter() - smoke_started:.1f}s)")
+        for target in _selected_targets(args.target):
+            final_dir = _build_target(target, output_dir, jobs, compiler, msvc_version)
+            if args.smoke:
+                smoke_started = time.perf_counter()
+                if target == "cli":
+                    run_smoke(final_dir, args.model_dir)
+                    print(
+                        "[smoke] CLI 干净目录冒烟全部通过"
+                        f"(耗时 {time.perf_counter() - smoke_started:.1f}s)"
+                    )
+                else:
+                    run_gui_smoke(final_dir)
+                    print(
+                        "[smoke] GUI 干净目录 offscreen 冒烟全部通过"
+                        f"(耗时 {time.perf_counter() - smoke_started:.1f}s)"
+                    )
     except (BuildError, OSError, subprocess.SubprocessError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 1

@@ -25,6 +25,12 @@ T-030 (FR-18, ARCHITECTURE.md section 7 stage 5): ``--with-nuitka`` appends
 an optional stage ⑤ (``python build_notika.py --clean --smoke`` -- Nuitka
 standalone onedir build + Python-free clean-directory smoke).  The default
 four-stage behaviour, timing and :data:`COMMANDS` stay unchanged.
+
+T-GUI-10 (FR-27/AC-43): stage ⑤ now builds the default ``--target all``
+(CLI + GUI onedir), runs the CLI smoke and then the clean-directory
+``QT_QPA_PLATFORM=offscreen`` GUI smoke (``imgconv-gui --smoke-test``), and
+finally asserts the GUI bundle has no embedded models, all six PNG icon
+resources and the runtime dependency manifest (PySide6 present, no paddle).
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ from pathlib import Path
 __all__ = [
     "BUILD_SMOKE_TITLE",
     "COMMANDS",
+    "GUI_BUNDLE_ASSERT_COMMAND",
     "NUITKA_COMMAND",
     "NUITKA_SMOKE_TITLE",
     "StageResult",
@@ -74,8 +81,20 @@ BUILD_COMMAND: list[str] = [sys.executable, "-m", "build", "--wheel"]
 BUILD_SMOKE_TITLE = "④ build 冒烟(python -m build --wheel + 临时 venv 安装 + imgconv --version)"
 
 #: 阶段⑤(T-030, 可选 ``--with-nuitka``): Nuitka onedir 构建 + 无 Python 干净目录冒烟。
+#: T-GUI-10 起 build_notika.py 默认 ``--target all``: 先 CLI 构建/冒烟, 再 GUI
+#: 构建 + 无 Python 干净目录 ``QT_QPA_PLATFORM=offscreen`` 冒烟。
 NUITKA_COMMAND: list[str] = [sys.executable, "build_notika.py", "--clean", "--smoke"]
 NUITKA_SMOKE_TITLE = "⑤ nuitka 冒烟(build_notika.py --clean --smoke)"
+#: 阶段⑤ 尾部断言(T-GUI-10/AC-43): GUI 产物无内嵌模型、六档 PNG、运行时依赖清单与体积。
+GUI_BUNDLE_ASSERT_COMMAND: list[str] = [
+    sys.executable,
+    "-c",
+    "from pathlib import Path; import build_notika as b; "
+    "app = Path('dist') / 'imgconv-gui'; "
+    "b.validate_gui_bundle(app); "
+    "b.check_gui_size_limits(app); "
+    "print('GUI bundle assertions passed: no embedded models, 6 PNG icons, PySide6 runtime deps')",
+]
 
 
 @dataclass
@@ -169,8 +188,15 @@ def run_build_smoke() -> tuple[bool, str]:
 
 
 def run_nuitka_smoke() -> tuple[bool, str]:
-    """Stage ⑤ (T-030, FR-18): run ``build_notika.py --clean --smoke``."""
-    return run_command(NUITKA_COMMAND)
+    """Stage ⑤ (T-030/T-GUI-10, FR-18/FR-27): build CLI+GUI, smoke both, assert bundle."""
+    pieces: list[str] = []
+    ok, output = run_command(NUITKA_COMMAND)
+    pieces.append(_section(" ".join(NUITKA_COMMAND[1:]) + " (CLI+GUI 构建与干净目录冒烟)", output))
+    if not ok:
+        return False, "\n".join(pieces)
+    ok, output = run_command(GUI_BUNDLE_ASSERT_COMMAND)
+    pieces.append(_section("GUI 产物断言(无 .onnx/六档 PNG/依赖清单/体积)", output))
+    return ok, "\n".join(pieces)
 
 
 def _print_report(results: list[StageResult]) -> None:
