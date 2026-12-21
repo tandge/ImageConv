@@ -8,7 +8,7 @@ append API used by the background import task's main-thread result apply.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -476,3 +476,53 @@ class ImageListModel(QAbstractListModel):
         index = self.index(row, 0)
         self.dataChanged.emit(index, index, list(self._PROCESS_CHANGED_ROLES))
         return True
+
+    # --- restore to source transitions (ARCHITECTURE.md §10.4; T-GUI-07) ---
+
+    @staticmethod
+    def _needs_restore(item: ImageItem) -> bool:
+        """True when *item* carries any processing state to clear (FR-24)."""
+        return (
+            item.params is not None
+            or item.status is not ItemStatus.ORIGINAL
+            or bool(item.degraded_steps)
+            or bool(item.error)
+        )
+
+    def restorable_uids(self, uids: Iterable[str]) -> list[str]:
+        """Return the uids among *uids* that have processing state, in model order."""
+        targets = {str(uid) for uid in uids}
+        if not targets:
+            return []
+        return [
+            item.uid for item in self._items if item.uid in targets and self._needs_restore(item)
+        ]
+
+    def restore_uids(self, uids: Iterable[str]) -> int:
+        """Reset the listed rows back to the untouched source view (FR-24).
+
+        Targets are processed in model order.  Rows already in the clean
+        original state are skipped without incrementing ``state_rev`` or
+        emitting signals.  Restored rows clear ``params``/``degraded_steps``/
+        ``error``, set ``status`` to ``ORIGINAL``, increment ``state_rev``
+        (invalidating stale processed thumbnails/background results) and emit
+        ``dataChanged`` for that single row only -- row count, order and
+        selection are never touched (single-level restore, no undo stack).
+        Returns the number of rows actually restored.
+        """
+        targets = {str(uid) for uid in uids}
+        if not targets:
+            return 0
+        restored = 0
+        for row, item in enumerate(self._items):
+            if item.uid not in targets or not self._needs_restore(item):
+                continue
+            item.params = None
+            item.status = ItemStatus.ORIGINAL
+            item.degraded_steps = []
+            item.error = None
+            item.state_rev = item.state_rev + 1
+            index = self.index(row, 0)
+            self.dataChanged.emit(index, index, list(self._PROCESS_CHANGED_ROLES))
+            restored += 1
+        return restored

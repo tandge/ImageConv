@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
         self._active_process_tasks: list[ProcessTask] = []
         self._process_running = False
         self._process_results: list[ProcessResult] = []
+        self._process_discarded = False
         self.thumbnails = thumbnails if thumbnails is not None else ThumbnailManager(self)
         self.thumbnail_manager = self.thumbnails
         self.thumb_pool = self.thumbnails.thumb_pool
@@ -454,8 +455,10 @@ class MainWindow(QMainWindow):
     def _build_restore_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(strings.STRINGS["toolbar.restore"], parent)
         self._style_menu(menu)
-        self._add_action(menu, "menu.restore.selected")
-        self._add_action(menu, "menu.restore.all")
+        selected = self._add_action(menu, "menu.restore.selected")
+        selected.triggered.connect(self._on_restore_selected_triggered)
+        all_action = self._add_action(menu, "menu.restore.all")
+        all_action.triggered.connect(self._on_restore_all_triggered)
         self.restore_menu = menu
         return menu
 
@@ -637,6 +640,7 @@ class MainWindow(QMainWindow):
         params_snapshot = params.copy() if isinstance(params, ProcessParams) else ProcessParams()
         self._process_running = True
         self._process_results = []
+        self._process_discarded = False
         self.grid.set_running_uids([target.uid for target in targets])
         self.process_dialog.begin_run(len(targets))
         self.status_bar.set_progress("process", 0, len(targets))
@@ -662,8 +666,10 @@ class MainWindow(QMainWindow):
             return
         item = self.image_model.item_for_uid(uid)
         if item is None:
+            self._process_discarded = True
             return
         if item.state_rev != payload.base_state_rev:
+            self._process_discarded = True
             self.grid.set_running(uid, False)
             return
         if payload.status in (ItemStatus.PROCESSED, ItemStatus.DEGRADED):
@@ -687,27 +693,46 @@ class MainWindow(QMainWindow):
         self._process_running = False
         self.grid.clear_running()
         self.status_bar.clear_progress()
+        discarded_any = self._process_discarded
+        self._process_discarded = False
         if not isinstance(result, ProcessBatchResult):
             self.process_dialog.abort_run()
             return
+        if discarded_any:
+            # A restore advanced state_rev while the batch was running, so
+            # some/all results were discarded as stale (FR-24).  Report only
+            # what actually applied; if nothing applied keep the restore
+            # notice instead of overwriting it with a stale batch summary.
+            entries = tuple(self._process_results)
+            if not entries:
+                self.process_dialog.abort_run()
+                return
+            success = sum(1 for entry in entries if entry.status is ItemStatus.PROCESSED)
+            degraded = sum(1 for entry in entries if entry.status is ItemStatus.DEGRADED)
+            failed = sum(1 for entry in entries if entry.status is ItemStatus.FAILED)
+        else:
+            entries = result.results
+            success = result.success
+            degraded = result.degraded
+            failed = result.failed
         degraded_lines = [
             format_process_degraded(
                 entry.index, entry.display_name, ", ".join(entry.degraded_steps)
             )
-            for entry in result.results
+            for entry in entries
             if entry.status is ItemStatus.DEGRADED
         ]
         failed_lines = [
             format_process_failed(entry.index, entry.display_name, entry.error or "")
-            for entry in result.results
+            for entry in entries
             if entry.status is ItemStatus.FAILED
         ]
         detail_lines = degraded_lines + failed_lines
-        self.process_dialog.finish_run(result.success, result.degraded, result.failed, detail_lines)
-        summary = format_process_summary(result.success, result.degraded, result.failed)
-        if result.failed > 0:
+        self.process_dialog.finish_run(success, degraded, failed, detail_lines)
+        summary = format_process_summary(success, degraded, failed)
+        if failed > 0:
             level = "error"
-        elif result.degraded > 0:
+        elif degraded > 0:
             level = "warning"
         else:
             level = "success"
@@ -716,7 +741,7 @@ class MainWindow(QMainWindow):
             len(failed_lines),
             max(0, _PROCESS_DETAIL_LIMIT - len(degraded_lines[:_PROCESS_DETAIL_LIMIT])),
         )
-        omitted_failures = result.failed - shown_failures
+        omitted_failures = failed - shown_failures
         if omitted_failures > 0:
             notice_lines.append(strings.get("notice.more_failures", n=omitted_failures))
         self.notice_bar.show_notice("\n".join(notice_lines), level)
@@ -729,6 +754,38 @@ class MainWindow(QMainWindow):
         self.status_bar.clear_progress()
         self.process_dialog.abort_run()
         self.notice_bar.show_notice(message, "error")
+
+    # --- restore to source flow (FR-24, AC-40) -----------------------------
+
+    def _on_restore_selected_triggered(self, *_args: object) -> None:
+        selected = self.grid.selected_uids()
+        if selected:
+            self._restore_uids(selected, all_mode=False)
+        else:
+            self._restore_uids(self.image_model.uids(), all_mode=True)
+
+    def _on_restore_all_triggered(self, *_args: object) -> None:
+        self._restore_uids(self.image_model.uids(), all_mode=True)
+
+    def _restore_uids(self, uids: list[str], *, all_mode: bool) -> int:
+        """Immediately restore *uids* to source (no confirmation dialog)."""
+        targets = self.image_model.restorable_uids(uids)
+        if not targets:
+            self.notice_bar.show_notice(strings.STRINGS["restore.none"], "info")
+            return 0
+        for uid in targets:
+            self.thumbnails.restore_source(uid)
+            self.grid.set_running(uid, False)
+        restored = self.image_model.restore_uids(targets)
+        if restored <= 0:
+            self.notice_bar.show_notice(strings.STRINGS["restore.none"], "info")
+            return 0
+        if all_mode:
+            text = strings.STRINGS["restore.all_done"]
+        else:
+            text = strings.get("restore.selected_done", n=restored)
+        self.notice_bar.show_notice(text, "success")
+        return restored
 
     # --- menu enable-state rules (FR-19 / §11.3) ---------------------------
 

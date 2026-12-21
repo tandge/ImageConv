@@ -405,6 +405,23 @@ class ThumbnailManager(QObject):
             self._failed.pop(key, None)
         return removed
 
+    def restore_source(self, uid: str) -> int:
+        """Drop processed thumbnail state for *uid* while keeping source cache.
+
+        Called before a restored item is re-requested (FR-24): processed
+        cache entries, in-flight processed requests and their failure records
+        are removed, and any processed ``_latest`` marker is cleared so stale
+        worker results cannot win.  Source keys are preserved so the next
+        ``request`` for the restored item returns the cached source pixmap
+        immediately (or queues an asynchronous source rebuild on a miss).
+        """
+        uid = str(uid)
+        removed = self.invalidate_processed(uid)
+        latest = self._latest.get(uid)
+        if latest is not None and latest[0] != SOURCE_TOKEN:
+            self._latest.pop(uid, None)
+        return removed
+
     def clear_uid(self, uid: str) -> int:
         """Remove every cache/dedup/failed entry for *uid* (T-GUI-12 cleanup)."""
         uid = str(uid)
