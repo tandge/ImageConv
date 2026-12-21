@@ -267,6 +267,8 @@ class MainWindow(QMainWindow):
 
         self.status_bar = StatusBar(central)
         layout.addWidget(self.status_bar)
+        self.grid.zoom_changed.connect(self._on_zoom_changed)
+        self.status_bar.set_zoom(self.grid.cell_width)
 
         self.setCentralWidget(central)
 
@@ -569,6 +571,9 @@ class MainWindow(QMainWindow):
 
     def _on_selection_changed(self) -> None:
         self.status_bar.set_selected(self.grid.selected_count())
+
+    def _on_zoom_changed(self, width: int) -> None:
+        self.status_bar.set_zoom(width)
 
     def target_uids(self) -> list[str]:
         """Selected uids in model order; all uids when nothing is selected."""

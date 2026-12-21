@@ -56,7 +56,18 @@ from imgconv.gui import icons, strings, theme
 from imgconv.gui.models import ImageItem, ImageListModel, ItemStatus, tooltip_for_item
 from imgconv.gui.thumbnails import ThumbnailManager
 
-__all__ = ["GridListView", "GridView", "ThumbnailDelegate"]
+__all__ = [
+    "WHEEL_DELTA_STEP",
+    "ZOOM_FACTOR",
+    "GridListView",
+    "GridView",
+    "ThumbnailDelegate",
+]
+
+#: Wheel-zoom factor applied once per full wheel notch (ADR-29, FR-25).
+ZOOM_FACTOR = 1.1
+#: Angle-delta units (1/8 degree) in one standard wheel notch.
+WHEEL_DELTA_STEP = 120
 
 _BADGE_TEXT_KEYS = {
     ItemStatus.ORIGINAL: "grid.badge.original",
@@ -475,12 +486,15 @@ class GridListView(QListView):
 
     selection_changed = Signal()
     hover_index_changed = Signal(int)
+    #: Signed number of zoom notches requested by a wheel event.
+    zoom_requested = Signal(int)
     viewport_resized = Signal()
     model_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._hovered_row = -1
+        self._wheel_remainder = 0
         self.setObjectName("gridList")
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setResizeMode(QListView.ResizeMode.Adjust)
@@ -591,6 +605,39 @@ class GridListView(QListView):
             self.hover_index_changed.emit(-1)
         super().leaveEvent(event)
 
+    def event(self, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Wheel:
+            self.handle_wheel_event(event)
+            return True
+        return super().event(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """Use the wheel exclusively for whole-grid zoom (FR-25/ADR-29).
+
+        The event is always accepted and never forwarded to the default
+        scrolling implementation; vertical scrolling stays on the scrollbar.
+        Fractional notches (``angleDelta`` units below 120, or ``pixelDelta``
+        for high-precision wheels) are accumulated until a full notch is
+        reached.  Multiple notches in one event are reported as one signal so
+        the owning ``GridView`` performs a single re-layout.
+        """
+        self.handle_wheel_event(event)
+
+    def handle_wheel_event(self, event) -> None:
+        """Accumulate one wheel event and emit signed zoom notches."""
+        delta = int(event.angleDelta().y())
+        if delta == 0:
+            delta = int(event.pixelDelta().y())
+        if delta:
+            self._wheel_remainder += delta
+            steps = abs(self._wheel_remainder) // WHEEL_DELTA_STEP
+            if self._wheel_remainder < 0:
+                steps = -steps
+            if steps:
+                self._wheel_remainder -= steps * WHEEL_DELTA_STEP
+                self.zoom_requested.emit(steps)
+        event.accept()
+
     def viewportEvent(self, event) -> bool:  # noqa: N802
         handled = super().viewportEvent(event)
         if event.type() == QEvent.Type.Resize:
@@ -602,6 +649,8 @@ class GridView(QWidget):
     """Grid canvas: empty state + responsive thumbnail ``QListView``."""
 
     selection_changed = Signal()
+    #: Emitted with the new logical cell width whenever zoom changes it.
+    zoom_changed = Signal(int)
 
     def __init__(
         self,
@@ -632,6 +681,7 @@ class GridView(QWidget):
         self.view.hover_index_changed.connect(self._on_hover_changed)
         self.view.viewport_resized.connect(self._on_viewport_resized)
         self.view.model_changed.connect(self._on_view_model_changed)
+        self.view.zoom_requested.connect(self._on_zoom_requested)
         self._connect_manager(self._manager)
 
         self._layout = QVBoxLayout(self)
@@ -896,7 +946,47 @@ class GridView(QWidget):
         if clamped == self._cell_w:
             return
         self._cell_w = clamped
-        self._update_layout()
+        self.view.setUpdatesEnabled(False)
+        try:
+            self._update_layout()
+        finally:
+            self.view.setUpdatesEnabled(True)
+        self.view.viewport().update()
+        self.zoom_changed.emit(clamped)
+
+    def _on_zoom_requested(self, steps: int) -> None:
+        self.zoom_by_steps(steps)
+
+    def zoom_by_steps(self, steps: int) -> int:
+        """Apply signed wheel *steps* and return the resulting cell width.
+
+        Each notch multiplies by :data:`ZOOM_FACTOR` (rounded) or divides by
+        it, clamped to ``theme.CELL_MIN..theme.CELL_MAX``.  Multi-notch events
+        are evaluated sequentially and trigger one layout update.
+        """
+        steps = int(steps)
+        width = self._cell_w
+        if steps > 0:
+            for _ in range(steps):
+                width = round(width * ZOOM_FACTOR)
+                width = max(theme.CELL_MIN, min(theme.CELL_MAX, width))
+        elif steps < 0:
+            for _ in range(-steps):
+                width = round(width / ZOOM_FACTOR)
+                width = max(theme.CELL_MIN, min(theme.CELL_MAX, width))
+        if width != self._cell_w:
+            self.set_cell_width(width)
+        return self._cell_w
+
+    def zoom_in(self) -> int:
+        return self.zoom_by_steps(1)
+
+    def zoom_out(self) -> int:
+        return self.zoom_by_steps(-1)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """Route wheels over the empty-state / margins to the same zoom."""
+        self.view.handle_wheel_event(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
