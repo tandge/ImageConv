@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,9 @@ __all__ = [
     "ImageListModel",
     "ItemStatus",
     "ProcessParams",
+    "format_process_degraded",
+    "format_process_failed",
+    "format_process_summary",
     "opts_from_params",
     "tooltip_for_item",
 ]
@@ -64,6 +67,54 @@ class ProcessParams:
     grayscale: bool = False
     bw: bool = False
     dpi: int | None = None
+
+    def copy(self) -> ProcessParams:
+        """Return an independent copy of this parameter snapshot."""
+        return replace(self)
+
+    def any_enabled(self) -> bool:
+        """True when at least one of the eight FR-23 switches is enabled."""
+        return bool(
+            self.perspective
+            or self.orient is not None
+            or self.deskew
+            or self.trim
+            or self.brightness is not None
+            or self.contrast is not None
+            or self.grayscale
+            or self.bw
+            or self.dpi is not None
+        )
+
+
+def format_process_summary(success: int, degraded: int, failed: int) -> str:
+    """Return the panel/NoticeBar summary copy (``dialog.process.summary``)."""
+    return strings.get(
+        "dialog.process.summary",
+        success=int(success),
+        degraded=int(degraded),
+        failed=int(failed),
+    )
+
+
+def format_process_degraded(index: int, name: str, detail: str) -> str:
+    """Return one degraded detail line (``dialog.process.degraded_detail``)."""
+    return strings.get(
+        "dialog.process.degraded_detail",
+        index=int(index),
+        name=name,
+        detail=detail,
+    )
+
+
+def format_process_failed(index: int, name: str, reason: str) -> str:
+    """Return one failed detail line (``dialog.process.failed_detail``)."""
+    return strings.get(
+        "dialog.process.failed_detail",
+        index=int(index),
+        name=name,
+        reason=reason,
+    )
 
 
 def opts_from_params(params: ProcessParams | None) -> ConvertOptions:
@@ -366,3 +417,62 @@ class ImageListModel(QAbstractListModel):
             self._items.extend(items)
         finally:
             self.endInsertRows()
+
+    # --- process result transitions (ARCHITECTURE.md §10.4; T-GUI-06) ------
+
+    _PROCESS_CHANGED_ROLES = (
+        Qt.ItemDataRole.DisplayRole,
+        Qt.ItemDataRole.ToolTipRole,
+        Qt.ItemDataRole.UserRole,
+    )
+
+    def apply_process_result(
+        self,
+        uid: str,
+        *,
+        base_state_rev: int,
+        status: ItemStatus,
+        params: ProcessParams | None = None,
+        degraded_steps: Sequence[str] = (),
+        error: str | None = None,
+    ) -> bool:
+        """Apply one background process result to the matching row.
+
+        The row must still exist with ``state_rev == base_state_rev``; stale
+        or unknown results are discarded without touching the model or
+        emitting ``dataChanged``.  ``PROCESSED``/``DEGRADED`` replace the
+        item's params and clear any previous error; ``FAILED`` preserves the
+        item's previously successful params (or ``None``) and records
+        *error*.  Every applied result increments ``state_rev`` and emits
+        ``dataChanged`` for that single row only.
+        """
+        row = self.row_for_uid(uid)
+        if row is None:
+            return False
+        try:
+            new_status = ItemStatus(status)
+        except ValueError:
+            return False
+        if new_status is ItemStatus.ORIGINAL:
+            return False
+        item = self._items[row]
+        if item.state_rev != int(base_state_rev):
+            return False
+        if new_status in (ItemStatus.PROCESSED, ItemStatus.DEGRADED):
+            if params is not None:
+                item.params = (
+                    params.copy() if isinstance(params, ProcessParams) else replace(params)
+                )
+            if new_status is ItemStatus.DEGRADED:
+                item.degraded_steps = [str(step) for step in degraded_steps]
+            else:
+                item.degraded_steps = []
+            item.error = None
+        else:  # FAILED: keep the previous successful params (or None)
+            item.degraded_steps = []
+            item.error = "" if error is None else str(error)
+        item.status = new_status
+        item.state_rev = item.state_rev + 1
+        index = self.index(row, 0)
+        self.dataChanged.emit(index, index, list(self._PROCESS_CHANGED_ROLES))
+        return True

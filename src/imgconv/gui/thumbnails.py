@@ -267,6 +267,44 @@ class ThumbnailManager(QObject):
         for item in items:
             self.request(item, dpr)
 
+    def store_processed(
+        self, uid: str, state_rev: int, image: Any, dpr: float = 1.0
+    ) -> QPixmap | None:
+        """Write a worker-generated processed thumbnail into the cache.
+
+        ``ProcessTask`` returns the processed thumbnail ``QImage`` together
+        with ``item_done`` so the main thread can cache it under
+        ``(uid, state_rev, dpr_bucket)`` before applying the model result;
+        the grid's immediate refresh then hits the cache and never triggers
+        a second decode (ARCHITECTURE.md §10.6).  Must be called on the GUI
+        thread (creates a ``QPixmap``).
+        """
+        uid = str(uid)
+        state_rev = int(state_rev)
+        bucket = dpr_bucket(dpr)
+        key = (uid, state_rev, bucket)
+        if image is None:
+            return None
+        if isinstance(image, QPixmap):
+            pixmap = QPixmap(image)
+        else:
+            is_null = getattr(image, "isNull", None)
+            if callable(is_null) and is_null():
+                return None
+            pixmap = QPixmap.fromImage(image)
+        if pixmap.isNull():
+            return None
+        pixmap.setDevicePixelRatio(bucket)
+        token: object = state_rev
+        self._prune_uid_tokens(uid, keep_token=token)
+        self._latest[uid] = (token, state_rev)
+        self._pending.pop(key, None)
+        self._failed.pop(key, None)
+        self._put_cache(key, pixmap)
+        self.thumbnail_ready.emit(uid, state_rev, pixmap)
+        self.thumbnail_changed.emit(uid, state_rev)
+        return pixmap
+
     # --- result handling (main thread) ------------------------------------
 
     @staticmethod
