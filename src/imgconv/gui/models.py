@@ -418,6 +418,68 @@ class ImageListModel(QAbstractListModel):
         finally:
             self.endInsertRows()
 
+    # --- removal / clear (ARCHITECTURE.md §10.11; FR-28 / T-GUI-12) --------
+
+    @staticmethod
+    def _contiguous_ranges(rows: Sequence[int]) -> list[tuple[int, int]]:
+        """Group sorted row indexes into inclusive contiguous ranges."""
+        ranges: list[tuple[int, int]] = []
+        for row in rows:
+            if ranges and row == ranges[-1][1] + 1:
+                ranges[-1] = (ranges[-1][0], row)
+            else:
+                ranges.append((row, row))
+        return ranges
+
+    def remove_uids(self, uids: Iterable[str]) -> int:
+        """Remove the listed rows from the in-memory session list (FR-28).
+
+        Only matching row objects are dropped; unknown or duplicate uids are
+        ignored.  Contiguous row ranges are removed with ``beginRemoveRows`` /
+        ``endRemoveRows`` (never ``beginResetModel``), so remaining items keep
+        their relative order, object identity and processing state
+        (``params``/``status``/``state_rev``/``degraded_steps``/``error``).
+        Disk source files are never touched.  Returns the number of removed
+        rows; a call that matches nothing is a signal-free no-op.
+        """
+        targets = {str(uid) for uid in uids}
+        if not targets:
+            return 0
+        rows: list[int] = []
+        seen: set[str] = set()
+        for row, item in enumerate(self._items):
+            if item.uid in targets and item.uid not in seen:
+                seen.add(item.uid)
+                rows.append(row)
+        if not rows:
+            return 0
+        removed = 0
+        for start, end in reversed(self._contiguous_ranges(rows)):
+            self.beginRemoveRows(QModelIndex(), start, end)
+            try:
+                del self._items[start : end + 1]
+                removed += end - start + 1
+            finally:
+                self.endRemoveRows()
+        return removed
+
+    def clear_list(self) -> int:
+        """Remove every row from the in-memory session list (FR-28).
+
+        Emits a single contiguous ``rowsRemoved`` span and never uses
+        ``beginResetModel``; the disk source files are untouched.  Returns the
+        number of removed rows (0 with no signal when already empty).
+        """
+        count = len(self._items)
+        if count <= 0:
+            return 0
+        self.beginRemoveRows(QModelIndex(), 0, count - 1)
+        try:
+            self._items.clear()
+        finally:
+            self.endRemoveRows()
+        return count
+
     # --- process result transitions (ARCHITECTURE.md §10.4; T-GUI-06) ------
 
     _PROCESS_CHANGED_ROLES = (
