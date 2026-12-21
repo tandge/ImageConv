@@ -68,9 +68,23 @@ def export_merged_pdf(
     dst: Path,
     *,
     ocr: bool = False,
+    ocr_lang: str = "ch",
+    ocr_model_dir: Path | str | None = None,
 ):
-    """Indirection for core ``export_merged_pdf`` (test spies may patch either)."""
-    return guiops.export_merged_pdf(items, dst, ocr=ocr)
+    """Indirection for core ``export_merged_pdf`` (test spies may patch either).
+
+    Plain merges keep the historical ``ocr=False`` call shape for adapter
+    spies; OCR merges forward language and effective model directory too.
+    """
+    if ocr:
+        return guiops.export_merged_pdf(
+            items,
+            dst,
+            ocr=True,
+            ocr_lang=ocr_lang,
+            ocr_model_dir=None if ocr_model_dir is None else Path(ocr_model_dir),
+        )
+    return guiops.export_merged_pdf(items, dst, ocr=False)
 
 
 def sanitize_filename(name: str) -> str:
@@ -458,6 +472,7 @@ class ExportBatchResult:
     merged_dst: Path | None = None
     pages: int = 0
     cancelled: bool = False
+    ocr: bool = False
 
 
 #: Convenience alias for callers using the shorter result name.
@@ -472,13 +487,21 @@ def _target_extension(fmt: str) -> str:
     return _FORMAT_EXTENSIONS.get(value, value)
 
 
-def export_options_from_params(params: ProcessParams | None) -> converter.ConvertOptions:
-    """Map *params* onto fixed GUI export options (ADR-34, FR-21).
+def export_options_from_params(
+    params: ProcessParams | None,
+    *,
+    ocr: bool = False,
+    ocr_lang: str = "ch",
+    ocr_model_dir: Path | str | None = None,
+) -> converter.ConvertOptions:
+    """Map *params* onto fixed GUI export options (ADR-34, FR-21/FR-22).
 
     Explicit format selection always re-encodes (``force=True``), existing
     targets are never overwritten, and the advanced CLI defaults are pinned:
-    first frame, quality 85, lossless off, white background, SVG scale 1.0
-    and no OCR text layer for plain PDF.
+    first frame, quality 85, lossless off, white background, SVG scale 1.0.
+    Plain PDF exports keep ``ocr=False``; double-layer OCR PDF exports pass
+    ``ocr=True`` together with the session language and effective model
+    directory (``None`` = core default cache).
     """
     opts = opts_from_params(params)
     return replace(
@@ -490,7 +513,9 @@ def export_options_from_params(params: ProcessParams | None) -> converter.Conver
         lossless=False,
         bg=(255, 255, 255),
         svg_scale=1.0,
-        ocr=False,
+        ocr=bool(ocr),
+        ocr_lang=str(ocr_lang),
+        ocr_model_dir=None if ocr_model_dir is None else Path(ocr_model_dir),
     )
 
 
@@ -517,20 +542,23 @@ def _coerce_export_target(target: object) -> ExportTarget:
 
 
 class ExportTask(QRunnable):
-    """Background format conversion / plain merged PDF export (FR-21, AC-37).
+    """Background format conversion / PDF export (FR-21, FR-22, AC-37, AC-38).
 
     The task runs on ``MainWindow.batch_pool`` (serial) from a GUI-thread
     snapshot; it never touches the model/widgets or source files and reports
     exclusively through :class:`TaskSignals`.  Per-file work calls core
     ``convert_one`` with the fixed GUI export options (``force=True``,
-    ``overwrite=False``, quality 85, white background, SVG scale 1.0 and
-    ``ocr=False`` for plain PDF).  Output names are flat
-    ``sanitize_filename(stem) + "." + ext`` and every target goes through
-    ``resolve_conflict(..., overwrite=False)`` immediately before encoding so
-    same-name files in one batch receive ``_1``/``_2`` suffixes.  Per-file
-    failures are isolated and keep the core reason; a merged export calls
-    core ``export_merged_pdf(..., ocr=False)`` in snapshot order.  Zero-argument
-    construction stays valid for the T-GUI-01 skeleton compatibility test.
+    ``overwrite=False``, frames ``first``, quality 85, lossless off, white
+    background and SVG scale 1.0).  Plain PDF exports keep ``ocr=False``;
+    double-layer OCR PDF exports set ``ocr=True`` with the session language and
+    effective model directory and report progress phase ``ocr_pdf``.  Output
+    names are flat ``sanitize_filename(stem) + "." + ext`` and every target
+    goes through ``resolve_conflict(..., overwrite=False)`` immediately before
+    encoding so same-name files in one batch receive ``_1``/``_2`` suffixes.
+    Per-file failures are isolated and keep the core reason; a merged export
+    calls core ``export_merged_pdf`` in snapshot order (plain calls keep the
+    historical ``ocr=False`` shape).  Zero-argument construction stays valid
+    for the T-GUI-01 skeleton compatibility test.
     """
 
     def __init__(
@@ -540,6 +568,9 @@ class ExportTask(QRunnable):
         output_dir: Path | str | None = None,
         *,
         mode: str = "files",
+        ocr: bool = False,
+        ocr_lang: str = "ch",
+        ocr_model_dir: Path | str | None = None,
         signals: TaskSignals | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
@@ -551,8 +582,16 @@ class ExportTask(QRunnable):
         self.fmt = str(fmt or "").strip().lower()
         self.output_dir = None if output_dir is None else Path(output_dir)
         self.mode = mode
+        self.ocr = bool(ocr)
+        self.ocr_lang = str(ocr_lang or "ch")
+        self.ocr_model_dir = None if ocr_model_dir is None else Path(ocr_model_dir)
         self.signals = signals if signals is not None else TaskSignals()
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+
+    @property
+    def phase(self) -> str:
+        """Status-bar progress phase: ``ocr_pdf`` for double-layer PDFs."""
+        return "ocr_pdf" if self.ocr else "export"
 
     def cancel(self) -> None:
         """Request cancellation at the next file boundary (window close)."""
@@ -582,6 +621,7 @@ class ExportTask(QRunnable):
                     success=0,
                     failed=0,
                     results=(),
+                    ocr=self.ocr,
                 )
             )
             return
@@ -589,7 +629,7 @@ class ExportTask(QRunnable):
             raise ValueError("output_dir is required for an export task")
         if not self.fmt:
             raise ValueError("fmt is required for an export task")
-        self.signals.progress.emit(0, total, "export")
+        self.signals.progress.emit(0, total, self.phase)
         if self.mode == "merged":
             self._run_merged(targets, total)
         else:
@@ -608,7 +648,12 @@ class ExportTask(QRunnable):
                 break
             dst: Path | None = None
             try:
-                opts = export_options_from_params(target.params)
+                opts = export_options_from_params(
+                    target.params,
+                    ocr=self.ocr,
+                    ocr_lang=self.ocr_lang,
+                    ocr_model_dir=self.ocr_model_dir,
+                )
                 base_name = sanitize_filename(target.source_path.stem)
                 dst = resolve_conflict(output_dir / f"{base_name}.{ext}", overwrite=False)
                 record = convert_one(target.source_path, dst, self.fmt, opts)
@@ -636,7 +681,7 @@ class ExportTask(QRunnable):
             )
             results.append(item_result)
             self.signals.item_done.emit(target.uid, target.state_rev, item_result)
-            self.signals.progress.emit(index, total, "export")
+            self.signals.progress.emit(index, total, self.phase)
         self.signals.finished.emit(
             ExportBatchResult(
                 mode="files",
@@ -647,6 +692,7 @@ class ExportTask(QRunnable):
                 failed=failed,
                 results=tuple(results),
                 cancelled=cancelled,
+                ocr=self.ocr,
             )
         )
 
@@ -664,13 +710,25 @@ class ExportTask(QRunnable):
                     failed=0,
                     results=(),
                     cancelled=True,
+                    ocr=self.ocr,
                 )
             )
             return
-        items = [
-            (target.source_path, export_options_from_params(target.params)) for target in targets
-        ]
-        merged = export_merged_pdf(items, output_dir / "合并文档.pdf", ocr=False)
+        if self.ocr:
+            items = [(target.source_path, opts_from_params(target.params)) for target in targets]
+            merged = export_merged_pdf(
+                items,
+                output_dir / "合并文档.pdf",
+                ocr=True,
+                ocr_lang=self.ocr_lang,
+                ocr_model_dir=self.ocr_model_dir,
+            )
+        else:
+            items = [
+                (target.source_path, export_options_from_params(target.params))
+                for target in targets
+            ]
+            merged = export_merged_pdf(items, output_dir / "合并文档.pdf", ocr=False)
         records = list(getattr(merged, "records", ()) or ())
         results: list[ExportItemResult] = []
         success = failed = 0
@@ -705,7 +763,7 @@ class ExportTask(QRunnable):
             )
             results.append(item_result)
             self.signals.item_done.emit(target.uid, target.state_rev, item_result)
-            self.signals.progress.emit(offset + 1, total, "export")
+            self.signals.progress.emit(offset + 1, total, self.phase)
         self.signals.finished.emit(
             ExportBatchResult(
                 mode="merged",
@@ -717,6 +775,7 @@ class ExportTask(QRunnable):
                 results=tuple(results),
                 merged_dst=None if merged_dst is None else Path(merged_dst),
                 pages=int(getattr(merged, "pages", 0) or 0),
+                ocr=self.ocr,
             )
         )
 

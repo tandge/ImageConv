@@ -15,6 +15,7 @@ tasks; the T-GUI-13 about button/dialog is intentionally absent here.
 
 from __future__ import annotations
 
+import os
 import uuid
 from pathlib import Path
 
@@ -73,6 +74,7 @@ _MODEL_SOURCE_KEYS = {
     "env": "status.ocr.env",
 }
 _OCR_LANGS = ("ch", "en")
+_OCR_MODEL_DIR_ENV = "IMGCONV_OCR_MODEL_DIR"
 _CONVERT_FORMAT_KEYS = (
     "menu.convert.bmp",
     "menu.convert.png",
@@ -252,6 +254,8 @@ class MainWindow(QMainWindow):
         )
         self.ocr_lang = "ch"
         self.ocr_model_dir: Path | None = None
+        env_model_dir = os.environ.get(_OCR_MODEL_DIR_ENV, "").strip()
+        self.ocr_env_model_dir: Path | None = Path(env_model_dir) if env_model_dir else None
         self.actions: dict[str, QAction] = {}
         self.menus: dict[str, QMenu] = {}
         self.buttons: dict[str, QToolButton] = {}
@@ -303,6 +307,7 @@ class MainWindow(QMainWindow):
 
         self.status_bar = StatusBar(central)
         layout.addWidget(self.status_bar)
+        self.status_bar.set_model_source(self._ocr_model_source())
         self.grid.zoom_changed.connect(self._on_zoom_changed)
         self.status_bar.set_zoom(self.grid.cell_width)
 
@@ -439,8 +444,10 @@ class MainWindow(QMainWindow):
     def _build_ocr_menu(self, parent: QWidget) -> QMenu:
         menu = QMenu(strings.STRINGS["toolbar.ocr_pdf"], parent)
         self._style_menu(menu)
-        self._add_action(menu, "menu.ocr.merge")
-        self._add_action(menu, "menu.ocr.single")
+        merge = self._add_action(menu, "menu.ocr.merge")
+        single = self._add_action(menu, "menu.ocr.single")
+        merge.triggered.connect(self._on_ocr_merge_triggered)
+        single.triggered.connect(self._on_ocr_single_triggered)
         menu.addSeparator()
         self.ocr_lang_group = QActionGroup(self)
         self.ocr_lang_group.setExclusive(True)
@@ -477,7 +484,20 @@ class MainWindow(QMainWindow):
         self.restore_menu = menu
         return menu
 
-    # --- session config handlers (thin skeleton; OCR runtime lands T-GUI-09) --
+    # --- session config handlers (FR-22; T-GUI-09) -------------------------
+
+    def effective_ocr_model_dir(self) -> Path | None:
+        """OCR model directory priority: explicit selection > env > default cache."""
+        if self.ocr_model_dir is not None:
+            return self.ocr_model_dir
+        return self.ocr_env_model_dir
+
+    def _ocr_model_source(self) -> str:
+        if self.ocr_model_dir is not None:
+            return "custom"
+        if self.ocr_env_model_dir is not None:
+            return "env"
+        return "cache"
 
     def _set_ocr_lang(self, lang: str) -> None:
         if lang not in _OCR_LANGS:
@@ -493,12 +513,12 @@ class MainWindow(QMainWindow):
         if selected is None:
             return
         self.ocr_model_dir = Path(selected)
-        self.status_bar.set_model_source("custom")
+        self.status_bar.set_model_source(self._ocr_model_source())
         self._update_action_states()
 
     def _on_model_reset_triggered(self, *_args: object) -> None:
         self.ocr_model_dir = None
-        self.status_bar.set_model_source("cache")
+        self.status_bar.set_model_source(self._ocr_model_source())
         self._update_action_states()
 
     # --- import flow (FR-20, AC-36) ----------------------------------------
@@ -802,13 +822,19 @@ class MainWindow(QMainWindow):
         self.notice_bar.show_notice(text, "success")
         return restored
 
-    # --- export flow (FR-21, AC-37; ARCHITECTURE §10.9) -------------------
+    # --- export flow (FR-21/FR-22, AC-37/AC-38; ARCHITECTURE §10.9) -------
 
     def _on_export_format_triggered(self, fmt: str, *_args: object) -> None:
         self._run_export(fmt, merged=False)
 
     def _on_export_merge_triggered(self, *_args: object) -> None:
         self._run_export("pdf", merged=True)
+
+    def _on_ocr_merge_triggered(self, *_args: object) -> None:
+        self._run_export("pdf", merged=True, ocr=True)
+
+    def _on_ocr_single_triggered(self, *_args: object) -> None:
+        self._run_export("pdf", merged=False, ocr=True)
 
     def _export_target_snapshot(self) -> list[ExportTarget]:
         """Snapshot targets in model order (selected subset or all rows)."""
@@ -829,16 +855,26 @@ class MainWindow(QMainWindow):
             )
         return targets
 
-    def _run_export(self, fmt: str, *, merged: bool) -> None:
+    def _run_export(self, fmt: str, *, merged: bool, ocr: bool = False) -> None:
         if self.is_list_empty():
             return
         targets = self._export_target_snapshot()
         if not targets:
             return
+        ocr_lang = self.ocr_lang
+        ocr_model_dir = self.effective_ocr_model_dir()
         selected = self.dialog_provider.pick_output_directory(self)
         if selected is None:
             return
-        self._start_export(targets, fmt, Path(selected), merged=merged)
+        self._start_export(
+            targets,
+            fmt,
+            Path(selected),
+            merged=merged,
+            ocr=ocr,
+            ocr_lang=ocr_lang,
+            ocr_model_dir=ocr_model_dir,
+        )
 
     def _start_export(
         self,
@@ -847,22 +883,29 @@ class MainWindow(QMainWindow):
         output_dir: Path,
         *,
         merged: bool = False,
+        ocr: bool = False,
+        ocr_lang: str = "ch",
+        ocr_model_dir: Path | None = None,
     ) -> None:
         if not targets:
             return
-        self.status_bar.set_progress("export", 0, len(targets))
+        phase = "ocr_pdf" if ocr else "export"
+        self.status_bar.set_progress(phase, 0, len(targets))
         task = ExportTask(
             targets,
             fmt,
             output_dir,
             mode="merged" if merged else "files",
+            ocr=ocr,
+            ocr_lang=ocr_lang,
+            ocr_model_dir=ocr_model_dir,
             signals=self.export_signals,
         )
         self._active_export_tasks.append(task)
         self.batch_pool.start(task)
 
-    def _on_export_progress(self, done: int, total: int, _phase: str) -> None:
-        self.status_bar.set_progress("export", done, total)
+    def _on_export_progress(self, done: int, total: int, phase: str) -> None:
+        self.status_bar.set_progress(phase or "export", done, total)
 
     def _export_failure_lines(self, result: ExportBatchResult) -> list[str]:
         failed_entries = [entry for entry in result.results if entry.status != "success"]
@@ -890,8 +933,9 @@ class MainWindow(QMainWindow):
         if result.mode == "merged":
             self._finish_merged_export(result, failure_lines)
             return
+        summary_key = "export.ocr_single_done" if result.ocr else "export.done"
         summary = strings.get(
-            "export.done",
+            summary_key,
             success=result.success,
             failed=result.failed,
             output_dir="" if result.output_dir is None else str(result.output_dir),
@@ -905,7 +949,7 @@ class MainWindow(QMainWindow):
         self.notice_bar.show_notice("\n".join([summary, *failure_lines]), level)
 
     def _finish_merged_export(self, result: ExportBatchResult, failure_lines: list[str]) -> None:
-        if result.merged_dst is None:
+        if result.merged_dst is None or result.pages <= 0:
             reason = next(
                 (
                     entry.reason
@@ -917,8 +961,9 @@ class MainWindow(QMainWindow):
             text = strings.get("export.failed_global", reason=reason)
             self.notice_bar.show_notice("\n".join([text, *failure_lines]), "error")
             return
+        summary_key = "export.ocr_merge_done" if result.ocr else "export.pdf_merge_done"
         summary = strings.get(
-            "export.pdf_merge_done",
+            summary_key,
             path=str(result.merged_dst),
             pages=result.pages,
         )
