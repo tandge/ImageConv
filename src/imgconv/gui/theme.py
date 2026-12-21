@@ -152,6 +152,16 @@ INDEX_BADGE_HEIGHT = 18
 INDEX_BADGE_PADDING_H = SPACE_2
 CARD_SHADOW_1_COLOR = "rgba(0,0,0,0.06)"
 
+# --- drag / drop indicator (UI-Spec v1.2 §4.3/§4.8; T-GUI-05) ---------------
+# Derived tokens so the Delegate/Viewport painter never duplicates a literal
+# or magic size (ARCHITECTURE.md §11.1; FR-26).
+DRAG_SOURCE_OPACITY = 0.45
+DRAG_INDICATOR_COLOR = ACCENT
+DRAG_INDICATOR_GLOW_COLOR = PROGRESS_GLOW
+DRAG_INDICATOR_OFFSET = 3
+DRAG_INDICATOR_GLOW_WIDTH = 3
+DRAG_INDICATOR_RADIUS = RADIUS_PILL
+
 # --- sizes: controls / dialogs / progress -----------------------------------
 CONTROL_HEIGHT = 28
 BUTTON_HEIGHT = 32

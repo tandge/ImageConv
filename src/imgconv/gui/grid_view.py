@@ -18,12 +18,15 @@ Responsive layout follows UI-Spec v1.2 §3.1::
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import (
     QEvent,
     QItemSelectionModel,
     QModelIndex,
+    QPoint,
+    QPointF,
     QRectF,
     QSize,
     Qt,
@@ -31,6 +34,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QDrag,
     QFont,
     QFontMetrics,
     QHelpEvent,
@@ -53,12 +57,19 @@ from PySide6.QtWidgets import (
 )
 
 from imgconv.gui import icons, strings, theme
-from imgconv.gui.models import ImageItem, ImageListModel, ItemStatus, tooltip_for_item
+from imgconv.gui.models import (
+    ITEM_UIDS_MIME,
+    ImageItem,
+    ImageListModel,
+    ItemStatus,
+    tooltip_for_item,
+)
 from imgconv.gui.thumbnails import ThumbnailManager
 
 __all__ = [
     "WHEEL_DELTA_STEP",
     "ZOOM_FACTOR",
+    "DropTarget",
     "GridListView",
     "GridView",
     "ThumbnailDelegate",
@@ -68,6 +79,21 @@ __all__ = [
 ZOOM_FACTOR = 1.1
 #: Angle-delta units (1/8 degree) in one standard wheel notch.
 WHEEL_DELTA_STEP = 120
+
+
+@dataclass(frozen=True)
+class DropTarget:
+    """Resolved internal-drop insertion position for one viewport point.
+
+    ``insert_row`` uses ``QAbstractItemModel`` drop-row semantics (insert
+    before that row; ``rowCount`` appends).  ``indicator_row``/``below`` pick
+    the target cell edge painted by the Delegate (UI-Spec §4.8).
+    """
+
+    insert_row: int
+    indicator_row: int
+    below: bool
+
 
 _BADGE_TEXT_KEYS = {
     ItemStatus.ORIGINAL: "grid.badge.original",
@@ -123,6 +149,8 @@ class ThumbnailDelegate(QStyledItemDelegate):
         self._cell_h = theme.CELL_DEFAULT + theme.CELL_TEXT_BAND
         self._running: set[str] = set()
         self._hovered_row = -1
+        self._drag_source_uids: set[str] = set()
+        self._drop_indicator: tuple[int, bool] | None = None
         self._dpr = 1.0
         self._filename_font = _font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_FILENAME_WEIGHT)
         self._badge_font = _font(
@@ -175,6 +203,29 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
     def set_hovered_row(self, row: int) -> None:
         self._hovered_row = int(row)
+
+    # --- drag / drop visual state (UI-Spec §4.3/§4.8; T-GUI-05) ------------
+
+    @property
+    def drag_source_uids(self) -> set[str]:
+        return set(self._drag_source_uids)
+
+    def set_drag_source_uids(self, uids: Iterable[str]) -> None:
+        self._drag_source_uids = {str(uid) for uid in uids}
+
+    def is_drag_source(self, uid: str) -> bool:
+        return str(uid) in self._drag_source_uids
+
+    @property
+    def drop_indicator(self) -> tuple[int, bool] | None:
+        return self._drop_indicator
+
+    def set_drop_indicator(self, row: int, below: bool) -> None:
+        row = int(row)
+        self._drop_indicator = (row, bool(below)) if row >= 0 else None
+
+    def clear_drop_indicator(self) -> None:
+        self._drop_indicator = None
 
     # --- transient running display state ----------------------------------
 
@@ -253,10 +304,13 @@ class ThumbnailDelegate(QStyledItemDelegate):
             return
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = self._hovered_row == index.row()
+        drag_source = item.uid in self._drag_source_uids
         painter.save()
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            if drag_source:
+                painter.setOpacity(float(theme.DRAG_SOURCE_OPACITY))
             cell = QRectF(option.rect)
             base = QRectF(cell.left(), cell.top(), self._cell_w, self._cell_h)
             if hovered:
@@ -283,8 +337,40 @@ class ThumbnailDelegate(QStyledItemDelegate):
             self._paint_thumbnail(painter, thumb, item)
             self._paint_index(painter, thumb, index.row(), selected=selected)
             self._paint_text_band(painter, card, thumb, pad, item)
+            painter.setOpacity(1.0)
+            self._paint_drop_indicator(painter, base, index.row())
         finally:
             painter.restore()
+
+    def _paint_drop_indicator(self, painter: QPainter, base: QRectF, row: int) -> None:
+        """Paint the UI-Spec §4.8 insertion line for *row* when targeted."""
+        indicator = self._drop_indicator
+        if indicator is None or indicator[0] != row:
+            return
+        below = bool(indicator[1])
+        offset = float(theme.DRAG_INDICATOR_OFFSET)
+        line_w = float(theme.INDICATOR_WIDTH)
+        glow_w = float(theme.DRAG_INDICATOR_GLOW_WIDTH)
+        radius = float(theme.DRAG_INDICATOR_RADIUS)
+        if below:
+            center_y = base.bottom() + offset + line_w / 2.0
+        else:
+            center_y = base.top() - offset - line_w / 2.0
+        left = base.left()
+        width = max(0.0, base.width())
+        if glow_w > 0.0 and width > 0.0:
+            total = line_w + 2.0 * glow_w
+            glow_rect = QRectF(left, center_y - total / 2.0, width, total)
+            glow_radius = min(radius, total / 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._color(theme.DRAG_INDICATOR_GLOW_COLOR))
+            painter.drawRoundedRect(glow_rect, glow_radius, glow_radius)
+        if width > 0.0:
+            core_rect = QRectF(left, center_y - line_w / 2.0, width, line_w)
+            core_radius = min(radius, line_w / 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._color(theme.DRAG_INDICATOR_COLOR))
+            painter.drawRoundedRect(core_rect, core_radius, core_radius)
 
     def _paint_shadow(
         self,
@@ -490,15 +576,29 @@ class GridListView(QListView):
     zoom_requested = Signal(int)
     viewport_resized = Signal()
     model_changed = Signal(object)
+    #: Emitted when the drag source uid set or drop target changes.
+    drag_state_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._hovered_row = -1
         self._wheel_remainder = 0
+        self._pressed_index = QModelIndex()
+        self._drag_source_uids: set[str] = set()
+        self._drop_target: DropTarget | None = None
         self.setObjectName("gridList")
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setMovement(QListView.Movement.Static)
+        # ``setMovement(Static)`` resets Qt's drag state, so the InternalMove
+        # configuration must be applied afterwards (FR-26 / ADR-30).
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        # The Delegate paints the UI-Spec §4.8 insertion line itself; Qt's
+        # default drop indicator is disabled to avoid double drawing.
+        self.setDropIndicatorShown(False)
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
@@ -544,6 +644,8 @@ class GridListView(QListView):
         )
 
     def setModel(self, model) -> None:  # noqa: N802
+        self._clear_drag_state()
+        self._pressed_index = QModelIndex()
         previous = self.selectionModel()
         super().setModel(model)
         current = self.selectionModel()
@@ -585,10 +687,12 @@ class GridListView(QListView):
         if event.button() == Qt.MouseButton.LeftButton and self.selectionModel() is not None:
             index = self.indexAt(event.position().toPoint())
             if not index.isValid():
+                self._pressed_index = QModelIndex()
                 self.clear_selection()
                 self.viewport().update()
                 event.accept()
                 return
+            self._pressed_index = index
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -638,6 +742,193 @@ class GridListView(QListView):
                 self.zoom_requested.emit(steps)
         event.accept()
 
+    # --- internal drag reorder (FR-26 / ADR-30 / UI-Spec §4.8) ------------
+
+    @property
+    def pressed_index(self) -> QModelIndex:
+        return self._pressed_index
+
+    @property
+    def drag_source_uids(self) -> set[str]:
+        return set(self._drag_source_uids)
+
+    @property
+    def drop_target(self) -> DropTarget | None:
+        return self._drop_target
+
+    @property
+    def is_dragging(self) -> bool:
+        return bool(self._drag_source_uids)
+
+    def _apply_delegate_drag_state(self) -> None:
+        delegate = self.itemDelegate()
+        if hasattr(delegate, "set_drag_source_uids"):
+            delegate.set_drag_source_uids(self._drag_source_uids)
+        if hasattr(delegate, "clear_drop_indicator"):
+            if self._drop_target is None:
+                delegate.clear_drop_indicator()
+            else:
+                delegate.set_drop_indicator(
+                    self._drop_target.indicator_row, self._drop_target.below
+                )
+
+    def _set_drag_source_uids(self, uids: Iterable[str]) -> None:
+        value = {str(uid) for uid in uids}
+        if value != self._drag_source_uids:
+            self._drag_source_uids = value
+            self._apply_delegate_drag_state()
+            self.drag_state_changed.emit()
+            self.viewport().update()
+
+    def _set_drop_target(self, target: DropTarget | None) -> None:
+        if target != self._drop_target:
+            self._drop_target = target
+            self._apply_delegate_drag_state()
+            self.drag_state_changed.emit()
+            self.viewport().update()
+
+    def _clear_drop_target(self) -> None:
+        self._set_drop_target(None)
+
+    def _clear_drag_state(self) -> None:
+        if self._drag_source_uids or self._drop_target is not None:
+            self._drag_source_uids = set()
+            self._drop_target = None
+            self._apply_delegate_drag_state()
+            self.drag_state_changed.emit()
+            self.viewport().update()
+
+    def _card_rect(self, index: QModelIndex) -> QRectF:
+        rect = self.visualRect(index)
+        delegate = self.itemDelegate()
+        cell_w = float(getattr(delegate, "cell_width", rect.width()) or rect.width())
+        cell_h = float(getattr(delegate, "cell_height", rect.height()) or rect.height())
+        return QRectF(
+            rect.left(),
+            rect.top(),
+            min(float(rect.width()), cell_w),
+            min(float(rect.height()), cell_h),
+        )
+
+    def drop_target_at(self, pos: QPoint | QPointF) -> DropTarget | None:
+        """Resolve the insertion target for a viewport point (or ``None``).
+
+        Hovering a cell's upper half inserts before it, the lower half inserts
+        after it; blank space inside the viewport appends at the list end.
+        Positions outside the viewport (or an empty model) are illegal.
+        """
+        model = self.model()
+        if model is None or model.rowCount() <= 0:
+            return None
+        point = pos.toPoint() if isinstance(pos, QPointF) else QPoint(pos)
+        if not self.viewport().rect().contains(point):
+            return None
+        count = model.rowCount()
+        index = self.indexAt(point)
+        if not index.isValid() or not 0 <= index.row() < count:
+            return DropTarget(insert_row=count, indicator_row=count - 1, below=True)
+        row = index.row()
+        card = self._card_rect(index)
+        below = float(point.y()) >= card.center().y()
+        if below:
+            return DropTarget(insert_row=row + 1, indicator_row=row, below=True)
+        return DropTarget(insert_row=row, indicator_row=row, below=False)
+
+    def _drag_mime(self, event) -> Any:
+        mime = event.mimeData()
+        model = self.model()
+        if mime is None or model is None:
+            return None
+        if not mime.hasFormat(ITEM_UIDS_MIME):
+            return None
+        if not hasattr(model, "canDropMimeData"):
+            return None
+        if not model.canDropMimeData(mime, Qt.DropAction.MoveAction, 0, 0, QModelIndex()):
+            return None
+        return mime
+
+    def _event_point(self, event) -> QPoint:
+        return event.position().toPoint()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        mime = self._drag_mime(event)
+        if mime is None:
+            self._clear_drag_state()
+            event.ignore()
+            return
+        self._set_drag_source_uids(ImageListModel.decode_uids(mime))
+        self._set_drop_target(self.drop_target_at(self._event_point(event)))
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        mime = self._drag_mime(event)
+        if mime is None:
+            self._clear_drag_state()
+            event.ignore()
+            return
+        if not self._drag_source_uids:
+            self._set_drag_source_uids(ImageListModel.decode_uids(mime))
+        self._set_drop_target(self.drop_target_at(self._event_point(event)))
+        event.setDropAction(Qt.DropAction.MoveAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._clear_drag_state()
+        event.accept()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        try:
+            mime = self._drag_mime(event)
+            model = self.model()
+            target = self.drop_target_at(self._event_point(event)) if mime is not None else None
+            if mime is None or model is None or target is None:
+                event.ignore()
+                return
+            if not model.canDropMimeData(
+                mime, Qt.DropAction.MoveAction, target.insert_row, 0, QModelIndex()
+            ):
+                event.ignore()
+                return
+            if not model.dropMimeData(
+                mime, Qt.DropAction.MoveAction, target.insert_row, 0, QModelIndex()
+            ):
+                event.ignore()
+                return
+            event.setDropAction(Qt.DropAction.MoveAction)
+            event.accept()
+        finally:
+            self._clear_drag_state()
+
+    def startDrag(self, supportedActions) -> None:  # noqa: N802
+        """Drag only the pressed item, even when other rows are selected."""
+        model = self.model()
+        if model is None or not hasattr(model, "mimeData"):
+            return
+        index = self._pressed_index
+        if not index.isValid() or index.model() is not model:
+            index = self.currentIndex()
+        if not index.isValid() or index.model() is not model:
+            return
+        item = model.data(index, Qt.ItemDataRole.UserRole)
+        uid = getattr(item, "uid", None)
+        if uid is None:
+            return
+        mime = model.mimeData([index])
+        if mime is None or not mime.hasFormat(ITEM_UIDS_MIME):
+            return
+        self._set_drag_source_uids({str(uid)})
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        try:
+            self._exec_drag(drag)
+        finally:
+            self._clear_drag_state()
+            self.viewport().update()
+
+    def _exec_drag(self, drag: QDrag) -> Any:
+        return drag.exec(Qt.DropAction.MoveAction)
+
     def viewportEvent(self, event) -> bool:  # noqa: N802
         handled = super().viewportEvent(event)
         if event.type() == QEvent.Type.Resize:
@@ -682,6 +973,7 @@ class GridView(QWidget):
         self.view.viewport_resized.connect(self._on_viewport_resized)
         self.view.model_changed.connect(self._on_view_model_changed)
         self.view.zoom_requested.connect(self._on_zoom_requested)
+        self.view.drag_state_changed.connect(self._on_drag_state_changed)
         self._connect_manager(self._manager)
 
         self._layout = QVBoxLayout(self)
@@ -771,12 +1063,16 @@ class GridView(QWidget):
 
     def _detach_model(self) -> None:
         if self._bound_model is not None:
-            for signal, slot in (
+            connections = [
                 (self._bound_model.rowsInserted, self._on_rows_inserted),
                 (self._bound_model.rowsRemoved, self._on_rows_removed),
                 (self._bound_model.modelReset, self._on_model_reset),
                 (self._bound_model.dataChanged, self._on_data_changed),
-            ):
+            ]
+            order_changed = getattr(self._bound_model, "orderChanged", None)
+            if order_changed is not None:
+                connections.append((order_changed, self._on_order_changed))
+            for signal, slot in connections:
                 try:
                     signal.disconnect(slot)
                 except (RuntimeError, TypeError):
@@ -790,6 +1086,7 @@ class GridView(QWidget):
             model.rowsRemoved.connect(self._on_rows_removed)
             model.modelReset.connect(self._on_model_reset)
             model.dataChanged.connect(self._on_data_changed)
+            model.orderChanged.connect(self._on_order_changed)
         self._sync_from_model()
 
     def set_model(self, model: ImageListModel | None) -> None:
@@ -870,6 +1167,20 @@ class GridView(QWidget):
 
     def _on_hover_changed(self, row: int) -> None:
         self.delegate.set_hovered_row(row)
+        self.view.viewport().update()
+
+    def _on_drag_state_changed(self) -> None:
+        """Mirror the view's drag state into the Delegate (no model touch)."""
+        self.delegate.set_drag_source_uids(self.view.drag_source_uids)
+        target = self.view.drop_target
+        if target is None:
+            self.delegate.clear_drop_indicator()
+        else:
+            self.delegate.set_drop_indicator(target.indicator_row, target.below)
+        self.view.viewport().update()
+
+    def _on_order_changed(self) -> None:
+        """Repaint after an in-memory reorder (no thumbnail re-request)."""
         self.view.viewport().update()
 
     def _on_viewport_resized(self) -> None:

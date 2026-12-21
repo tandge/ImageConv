@@ -275,6 +275,7 @@ class MainWindow(QMainWindow):
         self.image_model.rowsInserted.connect(self._on_model_changed)
         self.image_model.rowsRemoved.connect(self._on_model_changed)
         self.image_model.modelReset.connect(self._on_model_changed)
+        self.image_model.orderChanged.connect(self._on_order_changed)
         self._on_model_changed()
 
     # --- toolbar and menus -------------------------------------------------
@@ -570,6 +571,11 @@ class MainWindow(QMainWindow):
         self._update_action_states()
 
     def _on_selection_changed(self) -> None:
+        self.status_bar.set_selected(self.grid.selected_count())
+
+    def _on_order_changed(self) -> None:
+        """Keep status-bar totals in sync after an in-memory reorder."""
+        self.status_bar.set_total(self.image_model.rowCount())
         self.status_bar.set_selected(self.grid.selected_count())
 
     def _on_zoom_changed(self, width: int) -> None:
