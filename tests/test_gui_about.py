@@ -502,9 +502,10 @@ def test_about_open_close_preserves_session_and_background_task(qtbot, tmp_path)
     dialog.brightness_spin.lineEdit().setText("25")
     params_before = dialog.build_params()
 
-    window.actions["menu.ocr.lang.en"].trigger()
+    window._set_ocr_lang("en")
     window.actions["menu.ocr.model_dir"].trigger()
     assert window.ocr_lang == "en"
+    assert window.ocr_langs == ("en",)
     assert window.ocr_model_dir == model_dir
     window.grid.set_running_uids({"u1"})
 

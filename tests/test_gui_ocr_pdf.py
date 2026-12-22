@@ -101,6 +101,19 @@ def _wait_thumbnails_idle(qtbot, window: MainWindow) -> None:
     qtbot.waitUntil(lambda: not window.thumbnails.pending_keys, timeout=_TIMEOUT_MS)
 
 
+def _select_ocr_langs(window: MainWindow, *langs: str) -> None:
+    """Drive the OCR language menu actions to leave exactly *langs* checked."""
+    wanted = set(langs)
+    for lang in ("ch", "en"):
+        action = window.actions[f"menu.ocr.lang.{lang}"]
+        if lang in wanted and not action.isChecked():
+            action.trigger()
+    for lang in ("ch", "en"):
+        action = window.actions[f"menu.ocr.lang.{lang}"]
+        if lang not in wanted and action.isChecked():
+            action.trigger()
+
+
 def _snapshot_files(paths: list[Path]) -> dict[Path, tuple[int, int, str]]:
     return {
         path: (
@@ -508,7 +521,7 @@ def test_ocr_merge_creates_three_page_double_layer_pdf_and_conflict(
         ]
     )
     qtbot.waitUntil(lambda: window.image_model.rowCount() == 3, timeout=3000)
-    window.actions["menu.ocr.lang.en"].trigger()
+    _select_ocr_langs(window, "en")
     engine = FakeOcrEngine()
     factory_calls = _patch_engine(monkeypatch, engine)
 
@@ -1124,7 +1137,7 @@ def test_ocr_single_spy_convert_one_receives_ocr_options_and_progress_phase(
         ]
     )
     qtbot.waitUntil(lambda: window.image_model.rowCount() == 2, timeout=3000)
-    window.actions["menu.ocr.lang.en"].trigger()
+    _select_ocr_langs(window, "en")
     factory_calls = _patch_engine(monkeypatch, FakeOcrEngine())
     convert_calls = []
     original_convert = converter.convert_one
@@ -1199,7 +1212,7 @@ def test_ocr_merge_spy_receives_opts_from_params_and_progress_phase(
         ]
     )
     qtbot.waitUntil(lambda: window.image_model.rowCount() == 2, timeout=3000)
-    window.actions["menu.ocr.lang.en"].trigger()
+    _select_ocr_langs(window, "en")
     _patch_engine(monkeypatch, FakeOcrEngine())
     merge_calls = []
     original_merge = guiops.export_merged_pdf
@@ -1247,28 +1260,60 @@ def test_ocr_merge_spy_receives_opts_from_params_and_progress_phase(
     )
 
 
-def test_ocr_language_actions_are_exclusive_and_update_status(qtbot, make_window):
+def test_ocr_language_actions_are_multi_select_and_update_status(qtbot, make_window):
     provider = FakeDialogProvider()
     window = _make_ocr_window(make_window, provider)
     ch = window.actions["menu.ocr.lang.ch"]
     en = window.actions["menu.ocr.lang.en"]
     assert window.ocr_lang == "ch"
+    assert window.ocr_langs == ("ch",)
     assert ch.isCheckable() and en.isCheckable()
     assert ch.isChecked() and not en.isChecked()
     assert ch.actionGroup() is window.ocr_lang_group
     assert en.actionGroup() is window.ocr_lang_group
-    assert window.ocr_lang_group.isExclusive()
+    assert not window.ocr_lang_group.isExclusive()
     assert window.status_bar.ocr_lang_label.text() == strings.ocr_lang_status("ch")
 
     en.trigger()
+    assert window.ocr_langs == ("ch", "en")
+    assert window.ocr_lang == "ch"  # mixed Chinese/English uses the ch model
+    assert ch.isChecked() and en.isChecked()
+    assert window.status_bar.ocr_lang_label.text() == strings.ocr_lang_status(("ch", "en"))
+
+    ch.trigger()
+    assert window.ocr_langs == ("en",)
     assert window.ocr_lang == "en"
     assert en.isChecked() and not ch.isChecked()
     assert window.status_bar.ocr_lang_label.text() == strings.ocr_lang_status("en")
 
     ch.trigger()
+    assert window.ocr_langs == ("ch", "en")
     assert window.ocr_lang == "ch"
-    assert ch.isChecked() and not en.isChecked()
-    assert window.status_bar.ocr_lang_label.text() == strings.ocr_lang_status("ch")
+    assert ch.isChecked() and en.isChecked()
+    assert window.status_bar.ocr_lang_label.text() == strings.ocr_lang_status(("ch", "en"))
+
+
+def test_ocr_multilang_selection_uses_ch_engine_for_mixed_documents(
+    qtbot, tmp_path, make_window, monkeypatch, ocr_sources
+):
+    out = tmp_path / "mixed_out"
+    models = tmp_path / "models"
+    provider = FakeDialogProvider(output_directory=out, model_directory=models)
+    window = _make_ocr_window(make_window, provider)
+    window.image_model.append_items([_item("uid-a", ocr_sources["a"])])
+    qtbot.waitUntil(lambda: window.image_model.rowCount() == 1, timeout=3000)
+    window.actions["menu.ocr.lang.en"].trigger()
+    assert window.ocr_langs == ("ch", "en")
+    engine = FakeOcrEngine()
+    factory_calls = _patch_engine(monkeypatch, engine)
+
+    window.actions["menu.ocr.merge"].trigger()
+    _wait_export_done(qtbot, window)
+
+    assert (out / "合并文档.pdf").is_file()
+    assert factory_calls == [("ch", models)]
+    assert engine.recognize_calls == [(900, 260)]
+    assert window.notice_bar.level == "success"
 
 
 def test_ocr_model_dir_priority_env_reset_and_session_only(

@@ -644,9 +644,10 @@ def test_clear_list_via_blank_context_menu_enters_empty_state_preserves_settings
     dialog.cancel_button.click()
     qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=2000)
 
-    window.actions["menu.ocr.lang.en"].trigger()
+    window._set_ocr_lang("en")
     window.actions["menu.ocr.model_dir"].trigger()
     assert window.ocr_lang == "en"
+    assert window.ocr_langs == ("en",)
     assert window.actions["menu.ocr.lang.en"].isChecked() is True
     assert window.ocr_model_dir == model_dir
     assert window.effective_ocr_model_dir() == model_dir

@@ -292,7 +292,7 @@ def test_restore_selected_restores_only_selected_and_preserves_session_state(
     window.grid.set_cell_width(200)
     window.process_dialog.perspective_check.setChecked(True)
     window.process_dialog.bw_check.setChecked(True)
-    window.actions["menu.ocr.lang.en"].trigger()
+    window._set_ocr_lang("en")
     window.ocr_model_dir = tmp_path / "models"
     _select_rows(window, 2, 0, 1)
     qtbot.waitUntil(lambda: window.grid.selected_rows() == [0, 1, 2], timeout=3000)
