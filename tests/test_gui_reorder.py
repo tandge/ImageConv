@@ -419,6 +419,7 @@ def test_grid_list_view_configures_internal_move(qtbot, make_window):
     assert view.dragDropMode() == QAbstractItemView.DragDropMode.InternalMove
     assert view.dragEnabled() is True
     assert view.acceptDrops() is True
+    assert view.viewport().acceptDrops() is True
     assert view.defaultDropAction() == Qt.DropAction.MoveAction
 
 

@@ -693,6 +693,12 @@ class GridListView(QListView):
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        # ``setMovement(Static)`` also clears the viewport's accept-drops flag;
+        # since the view's own flag is already set, later setAcceptDrops calls
+        # are a no-op and the viewport would never register a native drop
+        # target (breaking real mouse drags on Windows while synthetic tests
+        # still pass). Re-enable it explicitly on the viewport.
+        self.viewport().setAcceptDrops(True)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         # The Delegate paints the UI-Spec §4.8 insertion line itself; Qt's
         # default drop indicator is disabled to avoid double drawing.
