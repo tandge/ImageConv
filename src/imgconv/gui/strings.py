@@ -9,9 +9,15 @@ with the UI-Spec v1.2 line frame: ``status.ocr.lang`` is the template
 the language labels (visible status text stays ``OCR: 中文(ch)``).  The old
 §11.7 rows for those two keys (and the removed ``status.unselected``) are
 superseded; Primary Dev will sync the table separately.
+
+GUI OCR languages are multi-select (Issue #69): when more than one language
+is selected, their labels are joined with ``status.ocr.lang.joiner`` inside
+the same ``OCR: {lang}`` template.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 STRINGS: dict[str, str] = {
     # application / window
@@ -106,6 +112,7 @@ STRINGS: dict[str, str] = {
     "status.ocr.lang": "OCR: {lang}",
     "status.ocr.lang.ch": "中文(ch)",
     "status.ocr.lang.en": "English(en)",
+    "status.ocr.lang.joiner": " + ",
     "status.ocr.cache": "模型: 默认缓存",
     "status.ocr.custom": "模型: 自定义目录",
     "status.ocr.env": "模型: 环境变量",
@@ -164,9 +171,17 @@ def get(key: str, **kwargs: object) -> str:
     return template.format(**kwargs) if kwargs else template
 
 
-def ocr_lang_status(lang: str) -> str:
-    """Return the status-bar OCR segment for ``"ch"`` or ``"en"``."""
-    return get("status.ocr.lang", lang=STRINGS[f"status.ocr.lang.{lang}"])
+def ocr_lang_status(lang: str | Sequence[str]) -> str:
+    """Return the status-bar OCR segment for one or more language codes.
+
+    A single code (``"ch"`` / ``"en"``) keeps the historical output; a
+    sequence joins the selected labels in the given order (Issue #69).
+    Unknown codes raise ``KeyError`` through the ``STRINGS`` lookup.
+    """
+    langs = (lang,) if isinstance(lang, str) else tuple(lang)
+    joiner = STRINGS["status.ocr.lang.joiner"]
+    labels = [STRINGS[f"status.ocr.lang.{item}"] for item in langs]
+    return get("status.ocr.lang", lang=joiner.join(labels))
 
 
 __all__ = ["STRINGS", "get", "ocr_lang_status"]

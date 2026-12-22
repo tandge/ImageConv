@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QSize, Qt, QThreadPool
@@ -474,10 +475,11 @@ class StatusBar(QWidget):
     def set_zoom(self, width: int) -> None:
         self.zoom_label.setText(strings.get("status.zoom", width=width))
 
-    def set_ocr_lang(self, lang: str) -> None:
-        if lang not in _OCR_LANGS:
+    def set_ocr_lang(self, lang: str | Sequence[str]) -> None:
+        langs = (lang,) if isinstance(lang, str) else tuple(lang)
+        if not langs or any(item not in _OCR_LANGS for item in langs):
             raise ValueError(f"unsupported OCR language: {lang!r}")
-        self.ocr_lang_label.setText(strings.ocr_lang_status(lang))
+        self.ocr_lang_label.setText(strings.ocr_lang_status(langs))
 
     def set_model_source(self, source: str) -> None:
         try:
@@ -523,6 +525,7 @@ class MainWindow(QMainWindow):
             dialog_provider if dialog_provider is not None else QtDialogProvider(self)
         )
         self.ocr_lang = "ch"
+        self.ocr_langs: tuple[str, ...] = ("ch",)
         self.ocr_model_dir: Path | None = None
         env_model_dir = os.environ.get(_OCR_MODEL_DIR_ENV, "").strip()
         self.ocr_env_model_dir: Path | None = Path(env_model_dir) if env_model_dir else None
@@ -742,15 +745,18 @@ class MainWindow(QMainWindow):
         single.triggered.connect(self._on_ocr_single_triggered)
         menu.addSeparator()
         self.ocr_lang_group = QActionGroup(self)
-        self.ocr_lang_group.setExclusive(True)
+        # OCR languages are multi-select (Issue #69): checkboxes are independent
+        # so Chinese and English can be active together for mixed documents.
+        self.ocr_lang_group.setExclusive(False)
         lang_ch = self._add_action(menu, "menu.ocr.lang.ch")
         lang_en = self._add_action(menu, "menu.ocr.lang.en")
         for action, lang in ((lang_ch, "ch"), (lang_en, "en")):
             action.setCheckable(True)
             self.ocr_lang_group.addAction(action)
+            action.triggered.connect(
+                lambda checked, _lang=lang: self._on_ocr_lang_toggled(_lang, bool(checked))
+            )
         lang_ch.setChecked(True)
-        lang_ch.triggered.connect(lambda *_: self._set_ocr_lang("ch"))
-        lang_en.triggered.connect(lambda *_: self._set_ocr_lang("en"))
         model_dir = self._add_action(menu, "menu.ocr.model_dir")
         model_reset = self._add_action(menu, "menu.ocr.model_reset")
         model_dir.triggered.connect(self._on_model_dir_triggered)
@@ -791,14 +797,43 @@ class MainWindow(QMainWindow):
             return "env"
         return "cache"
 
-    def _set_ocr_lang(self, lang: str) -> None:
+    def _on_ocr_lang_toggled(self, lang: str, checked: bool) -> None:
+        """Update the selected OCR languages after a menu check/uncheck."""
         if lang not in _OCR_LANGS:
             raise ValueError(f"unsupported OCR language: {lang!r}")
-        self.ocr_lang = lang
-        action = self.actions[f"menu.ocr.lang.{lang}"]
-        if not action.isChecked():
-            action.setChecked(True)
-        self.status_bar.set_ocr_lang(lang)
+        selected = set(self.ocr_langs)
+        if checked:
+            selected.add(lang)
+        else:
+            selected.discard(lang)
+            if not selected:
+                # Multi-select still requires at least one active language.
+                self.actions[f"menu.ocr.lang.{lang}"].setChecked(True)
+                return
+        self._set_ocr_langs(selected)
+
+    def _set_ocr_lang(self, lang: str | Sequence[str]) -> None:
+        self._set_ocr_langs(lang)
+
+    def _set_ocr_langs(self, langs: str | Sequence[str]) -> None:
+        requested = {langs} if isinstance(langs, str) else set(langs)
+        unknown = requested - set(_OCR_LANGS)
+        if unknown:
+            bad = sorted(unknown, key=str)[0]
+            raise ValueError(f"unsupported OCR language: {bad!r}")
+        selected = tuple(lang for lang in _OCR_LANGS if lang in requested)
+        if not selected:
+            raise ValueError("at least one OCR language must be selected")
+        self.ocr_langs = selected
+        for lang in _OCR_LANGS:
+            action = self.actions[f"menu.ocr.lang.{lang}"]
+            want_checked = lang in requested
+            if action.isChecked() != want_checked:
+                action.setChecked(want_checked)
+        # The ch PP-OCRv4 recognizer covers mixed Chinese/English text, so it
+        # is the effective engine whenever Chinese is part of the selection.
+        self.ocr_lang = "ch" if "ch" in selected else "en"
+        self.status_bar.set_ocr_lang(selected)
 
     def _on_model_dir_triggered(self, *_args: object) -> None:
         selected = self.dialog_provider.pick_model_directory(self)

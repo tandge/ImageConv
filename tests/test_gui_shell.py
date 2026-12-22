@@ -227,7 +227,8 @@ def test_ocr_menu_order_radio_group_and_empty_state(qtbot):
     assert ch.isChecked() and not en.isChecked()
     assert ch.actionGroup() is window.ocr_lang_group
     assert en.actionGroup() is window.ocr_lang_group
-    assert window.ocr_lang_group.isExclusive()
+    assert not window.ocr_lang_group.isExclusive()
+    assert window.ocr_langs == ("ch",)
     assert ch.isEnabled() and en.isEnabled()
     assert window.actions["menu.ocr.model_dir"].isEnabled()
     assert not window.actions["menu.ocr.model_reset"].isEnabled()
@@ -248,22 +249,48 @@ def test_process_and_restore_menus_disabled_when_list_empty(qtbot):
         assert not window.actions[key].isEnabled()
 
 
-def test_ocr_language_toggle_updates_status_and_radio_state(qtbot):
+def test_ocr_language_toggle_updates_status_and_multi_select(qtbot):
     window = _window(qtbot)
+    ch = window.actions["menu.ocr.lang.ch"]
+    en = window.actions["menu.ocr.lang.en"]
     assert window.ocr_lang == "ch"
+    assert window.ocr_langs == ("ch",)
     assert window.status_bar.ocr_lang_label.text() == "OCR: 中文(ch)"
-    window.actions["menu.ocr.lang.en"].trigger()
+
+    en.trigger()
+    assert window.ocr_langs == ("ch", "en")
+    assert window.ocr_lang == "ch"  # mixed Chinese/English uses the ch model
+    assert ch.isChecked() and en.isChecked()
+    assert window.status_bar.ocr_lang_label.text() == "OCR: 中文(ch) + English(en)"
+
+    en.trigger()
+    assert window.ocr_langs == ("ch",)
+    assert window.ocr_lang == "ch"
+    assert ch.isChecked() and not en.isChecked()
+    assert window.status_bar.ocr_lang_label.text() == "OCR: 中文(ch)"
+
+    en.trigger()
+    ch.trigger()
+    assert window.ocr_langs == ("en",)
     assert window.ocr_lang == "en"
-    assert window.actions["menu.ocr.lang.en"].isChecked()
-    assert not window.actions["menu.ocr.lang.ch"].isChecked()
+    assert not ch.isChecked() and en.isChecked()
     assert window.status_bar.ocr_lang_label.text() == "OCR: English(en)"
-    window.actions["menu.ocr.lang.ch"].trigger()
-    assert window.ocr_lang == "ch"
-    assert window.status_bar.ocr_lang_label.text() == "OCR: 中文(ch)"
+
+    # The last selected OCR language cannot be unchecked.
+    en.trigger()
+    assert window.ocr_langs == ("en",)
+    assert window.ocr_lang == "en"
+    assert en.isChecked()
+    assert window.status_bar.ocr_lang_label.text() == "OCR: English(en)"
+
     with pytest.raises(ValueError):
         window._set_ocr_lang("fr")
     with pytest.raises(ValueError):
+        window._set_ocr_lang(())
+    with pytest.raises(ValueError):
         window.status_bar.set_ocr_lang("fr")
+    with pytest.raises(ValueError):
+        window.status_bar.set_ocr_lang(())
 
 
 def test_model_directory_actions_with_fake_provider(qtbot, tmp_path):
@@ -362,6 +389,8 @@ def test_status_bar_update_methods(qtbot):
     assert status.zoom_label.text() == "缩略图 240 px"
     assert status.ocr_lang_label.text() == "OCR: English(en)"
     assert status.model_label.text() == "模型: 自定义目录"
+    status.set_ocr_lang(("ch", "en"))
+    assert status.ocr_lang_label.text() == "OCR: 中文(ch) + English(en)"
     status.set_model_source("env")
     assert status.model_label.text() == "模型: 环境变量"
     with pytest.raises(ValueError):
@@ -580,6 +609,7 @@ def test_strings_ruled_values_and_helpers():
     assert strings.STRINGS["status.ocr.lang"] == "OCR: {lang}"
     assert strings.STRINGS["status.ocr.lang.ch"] == "中文(ch)"
     assert strings.STRINGS["status.ocr.lang.en"] == "English(en)"
+    assert strings.STRINGS["status.ocr.lang.joiner"] == " + "
     assert "status.unselected" not in strings.STRINGS
     assert strings.STRINGS["status.total"].format(total=4) == "共 4 张"
     assert strings.STRINGS["status.selected"].format(selected=1) == "选中 1"
@@ -591,8 +621,12 @@ def test_strings_ruled_values_and_helpers():
     assert strings.get("app.name") == "冰宁扫描助手"
     assert strings.ocr_lang_status("ch") == "OCR: 中文(ch)"
     assert strings.ocr_lang_status("en") == "OCR: English(en)"
+    assert strings.ocr_lang_status(("ch", "en")) == "OCR: 中文(ch) + English(en)"
+    assert strings.ocr_lang_status(["en", "ch"]) == "OCR: English(en) + 中文(ch)"
     with pytest.raises(KeyError):
         strings.ocr_lang_status("fr")
+    with pytest.raises(KeyError):
+        strings.ocr_lang_status(("ch", "fr"))
 
 
 def test_strings_required_keys_and_dialog_filter():
@@ -621,6 +655,7 @@ def test_strings_required_keys_and_dialog_filter():
         "menu.ocr.single",
         "menu.ocr.lang.ch",
         "menu.ocr.lang.en",
+        "status.ocr.lang.joiner",
         "menu.ocr.model_dir",
         "menu.ocr.model_reset",
         "menu.process.settings",
