@@ -25,6 +25,8 @@ STRINGS: dict[str, str] = {
     "toolbar.restore": "恢复原图",
     "toolbar.about": "关于",
     "toolbar.about.tooltip": "关于冰宁扫描助手",
+    "toolbar.close": "关闭",
+    "toolbar.close.tooltip": "关闭应用",
     # import menu
     "menu.import.file": "导入文件…",
     "menu.import.dir": "导入目录…",
