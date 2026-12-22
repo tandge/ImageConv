@@ -488,10 +488,25 @@ class AboutDialog(QDialog):
         if hasattr(self, "card"):
             self._update_card_width()
 
+    def _focus_close_button(self) -> None:
+        if self.isVisible():
+            self.close_button.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def showEvent(self, event) -> None:  # noqa: N802
         self._fit_to_parent()
         super().showEvent(event)
-        self.close_button.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self.activateWindow()
+        self.close_button.setFocus(Qt.FocusReason.OtherFocusReason)
+        QTimer.singleShot(0, self._focus_close_button)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and hasattr(self, "close_button")
+        ):
+            self.close_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         del event

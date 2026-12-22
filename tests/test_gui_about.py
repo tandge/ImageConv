@@ -127,19 +127,23 @@ def _select_rows(window: MainWindow, *rows: int) -> None:
 
 def _open_about_and(qtbot, window: MainWindow, handler) -> AboutDialog:
     """Click the About button and run *handler* inside the modal dialog."""
-    seen: dict[str, object] = {}
+    seen: dict[str, object] = {"ticks": 0, "focus_ticks": 0}
 
     def poll() -> None:
         dialog = QApplication.activeModalWidget()
         if isinstance(dialog, AboutDialog):
             seen["dialog"] = dialog
+            if not dialog.close_button.hasFocus() and int(seen["focus_ticks"]) < 100:
+                seen["focus_ticks"] = int(seen["focus_ticks"]) + 1
+                QTimer.singleShot(10, poll)
+                return
             try:
                 handler(dialog)
             except Exception as exc:  # pragma: no cover - re-raised after click returns
                 seen["error"] = exc
                 dialog.reject()
             return
-        ticks = int(seen.get("ticks", 0)) + 1
+        ticks = int(seen["ticks"]) + 1
         seen["ticks"] = ticks
         if ticks > 300:
             seen["error"] = AssertionError("AboutDialog did not become the active modal widget")
