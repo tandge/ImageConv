@@ -166,6 +166,126 @@ def _about_icon(color_token: str, size: int = theme.ABOUT_ICON_SIZE) -> QIcon:
     return QIcon(pixmap)
 
 
+def _close_icon(color_token: str, size: int = theme.ABOUT_ICON_SIZE) -> QIcon:
+    """Return the self-drawn ✕ line icon at *size* logical pixels."""
+    scale = 2
+    physical = max(1, int(size)) * scale
+    pixmap = QPixmap(physical, physical)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.scale(float(scale), float(scale))
+    pen = QPen(_qcolor(color_token))
+    pen.setWidthF(theme.ICON_STROKE)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    inset = float(size) * 0.27
+    opposite = float(size) - inset
+    painter.drawLine(QPointF(inset, inset), QPointF(opposite, opposite))
+    painter.drawLine(QPointF(opposite, inset), QPointF(inset, opposite))
+    painter.end()
+    pixmap.setDevicePixelRatio(float(scale))
+    return QIcon(pixmap)
+
+
+class _CloseButton(QToolButton):
+    """Toolbar exit control (X) at the far right; closes the main window."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hovered = False
+        self.setObjectName("closeButton")
+        tooltip = strings.STRINGS["toolbar.close.tooltip"]
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self.setAccessibleDescription(strings.STRINGS["toolbar.close"])
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self._icon_default = _close_icon(theme.LABEL_2)
+        self._icon_hover = _close_icon(theme.ACCENT)
+        self.setIcon(self._icon_default)
+        self.setIconSize(QSize(theme.ABOUT_ICON_SIZE, theme.ABOUT_ICON_SIZE))
+        self.setFixedSize(theme.ABOUT_BUTTON_HEIGHT, theme.ABOUT_BUTTON_HEIGHT)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setEnabled(True)
+        self.setProperty("hovered", False)
+        self.setProperty("focused", False)
+        self.setStyleSheet(self._stylesheet())
+        self.pressed.connect(self._update_shadow)
+        self.released.connect(self._update_shadow)
+
+    def _stylesheet(self) -> str:
+        return (
+            f"QToolButton#closeButton {{"
+            f" background-color: {theme.ABOUT_BUTTON_BG};"
+            f" color: {theme.LABEL};"
+            f" border: {theme.CONTROL_BORDER_WIDTH}px solid {theme.SEP};"
+            f" border-radius: {theme.RADIUS_PILL}px;"
+            f" padding: 0px;"
+            f" }}"
+            f"QToolButton#closeButton:hover {{"
+            f" background-color: {theme.SURFACE};"
+            f" border-color: {theme.SEP_STRONG};"
+            f" }}"
+            f"QToolButton#closeButton:pressed {{"
+            f" background-color: {theme.FILL};"
+            f" border-color: {theme.SEP};"
+            f" }}"
+            f"QToolButton#closeButton:focus {{"
+            f" border: {theme.CONTROL_BORDER_WIDTH}px solid {theme.ACCENT};"
+            f" }}"
+        )
+
+    def _update_shadow(self) -> None:
+        effect = self.graphicsEffect()
+        if self.hasFocus():
+            if not isinstance(effect, QGraphicsDropShadowEffect):
+                effect = QGraphicsDropShadowEffect(self)
+                self.setGraphicsEffect(effect)
+            effect.setBlurRadius(float(theme.CONTROL_GLOW_BLUR))
+            effect.setOffset(0.0, 0.0)
+            effect.setColor(_qcolor(theme.ACCENT_TINT))
+            return
+        if self._hovered and not self.isDown():
+            if not isinstance(effect, QGraphicsDropShadowEffect):
+                effect = QGraphicsDropShadowEffect(self)
+                self.setGraphicsEffect(effect)
+            effect.setBlurRadius(float(theme.BUTTON_PRIMARY_SHADOW_BLUR))
+            effect.setOffset(0.0, float(theme.BUTTON_PRIMARY_SHADOW_OFFSET_Y))
+            effect.setColor(_qcolor(theme.CARD_SHADOW_1_COLOR))
+            return
+        if effect is not None:
+            self.setGraphicsEffect(None)
+
+    def _set_hovered(self, hovered: bool) -> None:
+        if self._hovered == hovered:
+            return
+        self._hovered = hovered
+        self.setProperty("hovered", hovered)
+        self.setIcon(self._icon_hover if hovered else self._icon_default)
+        self._update_shadow()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        self.setProperty("focused", True)
+        self._update_shadow()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.setProperty("focused", False)
+        self._update_shadow()
+
+
 class _AboutButton(QToolButton):
     """Always-enabled About pill at the toolbar's right edge (§4.9/§11.10)."""
 
@@ -392,6 +512,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(strings.STRINGS["window.title"])
+        # Keep the OS-native close button even on window managers that honor
+        # explicit hints; the in-toolbar X button below is an additional path.
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, True)
         self.resize(*theme.WINDOW_DEFAULT)
         self.setMinimumSize(QSize(*theme.WINDOW_MIN))
 
@@ -543,6 +666,11 @@ class MainWindow(QMainWindow):
         self.about_button = self.aboutButton
         self.aboutButton.clicked.connect(self._on_about_clicked)
         layout.addWidget(self.aboutButton)
+        layout.addSpacing(theme.SPACE_2)
+        self.closeButton = _CloseButton(toolbar)
+        self.close_button = self.closeButton
+        self.closeButton.clicked.connect(self._on_close_clicked)
+        layout.addWidget(self.closeButton)
         return toolbar
 
     def _close_open_popups(self) -> None:
@@ -558,6 +686,11 @@ class MainWindow(QMainWindow):
         for menu in list(self.findChildren(QMenu)):
             if menu.isVisible():
                 menu.close()
+
+    def _on_close_clicked(self) -> None:
+        """Exit the GUI application through the standard window close path."""
+        self._close_open_popups()
+        self.close()
 
     def _on_about_clicked(self) -> None:
         self._close_open_popups()
