@@ -5,8 +5,8 @@ before the ``QApplication`` is constructed; Qt receives only the program
 name while :mod:`argparse` parses our own flags.  ``--smoke-test`` shows the
 main window and closes it on the next event-loop turn, returning 0.
 
-The T-GUI-13 application icon (``QApplication.setWindowIcon``) and about
-button/dialog are intentionally not part of this task.
+Right after construction the application icon is installed from the PNG
+resource family via :func:`imgconv.gui.icons.load_app_icon` (T-GUI-13).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication
 
-from imgconv.gui import strings
+from imgconv.gui import icons, strings
 from imgconv.gui.main_window import MainWindow
 
 __all__ = ["configure_high_dpi", "main"]
@@ -54,6 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         app = existing
     else:
         app = QApplication([sys.argv[0]])
+    app.setWindowIcon(icons.load_app_icon())
     app.setApplicationName(strings.STRINGS["app.name"])
     window = MainWindow()
     window.show()

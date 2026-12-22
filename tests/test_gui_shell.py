@@ -151,7 +151,6 @@ def test_toolbar_buttons_text_height_and_instant_popup(qtbot):
         assert button.menu() is not None
         assert window.menus[key] is button.menu()
     assert len(window.tool_buttons) == 5
-    assert not hasattr(window, "aboutButton")
 
 
 @pytest.mark.parametrize("key", ["import", "convert", "ocr_pdf", "process", "restore"])

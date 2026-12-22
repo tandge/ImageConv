@@ -1,13 +1,17 @@
-"""Project-original line icons for the GUI (UI-Spec v1.2 §5.2; T-GUI-01).
+"""Project-original line icons and application-icon loading for the GUI.
 
 The five toolbar big buttons use a 28×28 system-blue gradient rounded block
 (radius 8px) with a white 1.7px round-capped line glyph.  Glyphs are drawn
 with ``QPainter`` paths; no third-party icon pack, icon font or
-``PySide6.QtSvg`` is used.  Application-icon loading (``load_app_icon`` /
-``about_pixmap``) belongs to T-GUI-13 and is intentionally absent here.
+``PySide6.QtSvg`` is used.  :func:`load_app_icon` and :func:`about_pixmap`
+load the PNG icon family from ``resources/png`` (UI-Spec v1.2 §5.1; T-GUI-13).
 """
 
 from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -23,7 +27,26 @@ from PySide6.QtGui import (
 
 from imgconv.gui import theme
 
-__all__ = ["big_button_icon", "draw_line_icon", "empty_state_pixmap"]
+__all__ = [
+    "about_pixmap",
+    "big_button_icon",
+    "draw_line_icon",
+    "empty_state_pixmap",
+    "load_app_icon",
+    "resources_dir",
+]
+
+_LOGGER = logging.getLogger(__name__)
+_APP_ICON_FILES = (
+    "icon_16x16.png",
+    "icon_32x32.png",
+    "icon_48x48.png",
+    "icon_64x64.png",
+    "icon_128x128.png",
+    "icon_256x256.png",
+)
+_ABOUT_ICON_SOURCE = "icon_256x256.png"
+_resource_warning_emitted = False
 
 
 def _qcolor(token: str) -> QColor:
@@ -193,3 +216,108 @@ def empty_state_pixmap(size: int = theme.EMPTY_ICON_SIZE) -> QPixmap:
     painter.drawPath(text_path)
     painter.end()
     return pixmap
+
+
+def _has_png_dir(resources: Path) -> bool:
+    try:
+        return (resources / "png").is_dir()
+    except OSError:
+        return False
+
+
+def resources_dir() -> Path | None:
+    """Return the runtime ``resources/`` directory, or ``None`` when absent.
+
+    Packaged runs look next to the executable / ``sys.argv[0]`` first
+    (onedir layout ``dist/imgconv-gui/resources``); source runs search
+    upwards from this module for the repository root ``resources/``.
+    Every candidate must contain a ``png/`` directory.
+    """
+    candidates: list[Path] = []
+    executable = getattr(sys, "executable", "")
+    if executable:
+        try:
+            candidates.append(Path(executable).resolve().parent / "resources")
+        except OSError:
+            pass
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0:
+        try:
+            candidates.append(Path(argv0).resolve().parent / "resources")
+        except OSError:
+            pass
+    for candidate in candidates:
+        if _has_png_dir(candidate):
+            return candidate
+    try:
+        start = Path(__file__).resolve().parent
+    except OSError:
+        return None
+    for base in (start, *start.parents):
+        candidate = base / "resources"
+        if _has_png_dir(candidate):
+            return candidate
+    return None
+
+
+def _warn_resources_once(message: str) -> None:
+    global _resource_warning_emitted
+    if _resource_warning_emitted:
+        return
+    _resource_warning_emitted = True
+    _LOGGER.warning(message)
+
+
+def _load_png(path: Path) -> QPixmap:
+    try:
+        return QPixmap(str(path))
+    except Exception:  # noqa: BLE001 - missing/broken resources must never crash startup
+        return QPixmap()
+
+
+def load_app_icon() -> QIcon:
+    """Build the multi-size application icon from ``resources/png``.
+
+    Returns an empty :class:`QIcon` when the resources are missing or no PNG
+    can be read; a single warning is logged and startup is never blocked.
+    """
+    directory = resources_dir()
+    if directory is None:
+        _warn_resources_once("Application icon resources are missing; using an empty icon.")
+        return QIcon()
+    png_dir = directory / "png"
+    icon = QIcon()
+    added = 0
+    for name in _APP_ICON_FILES:
+        pixmap = _load_png(png_dir / name)
+        if not pixmap.isNull():
+            icon.addPixmap(pixmap)
+            added += 1
+    if added == 0:
+        _warn_resources_once("Application icon PNG files could not be loaded; using an empty icon.")
+        return QIcon()
+    return icon
+
+
+def about_pixmap(size: int = theme.DIALOG_ABOUT_ICON) -> QPixmap:
+    """Return the 256px icon smoothly scaled to *size* logical pixels.
+
+    Returns an empty :class:`QPixmap` when the icon resource is missing.
+    """
+    directory = resources_dir()
+    if directory is None:
+        _warn_resources_once("Application icon resources are missing; using an empty icon.")
+        return QPixmap()
+    source = _load_png(directory / "png" / _ABOUT_ICON_SOURCE)
+    if source.isNull():
+        _warn_resources_once("Application icon PNG files could not be loaded; using an empty icon.")
+        return QPixmap()
+    target = max(1, int(size))
+    scaled = source.scaled(
+        target,
+        target,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    scaled.setDevicePixelRatio(1.0)
+    return scaled
