@@ -3,10 +3,12 @@
 ``imgconv-gui`` maps to :func:`main`.  High-DPI rounding policy is set
 before the ``QApplication`` is constructed; Qt receives only the program
 name while :mod:`argparse` parses our own flags.  ``--smoke-test`` shows the
-main window and closes it on the next event-loop turn, returning 0.
+main window, asserts that the installed application icon is non-null and
+closes it on the next event-loop turn, returning 0.
 
 Right after construction the application icon is installed from the PNG
-resource family via :func:`imgconv.gui.icons.load_app_icon` (T-GUI-13).
+resource family via :func:`imgconv.gui.icons.load_app_icon` (T-GUI-13);
+the packaged smoke test relies on that icon resource being present.
 """
 
 from __future__ import annotations
@@ -56,6 +58,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         app = QApplication([sys.argv[0]])
     app.setWindowIcon(icons.load_app_icon())
     app.setApplicationName(strings.STRINGS["app.name"])
+    if args.smoke_test and app.windowIcon().isNull():
+        raise RuntimeError("smoke test failed: QApplication.windowIcon() is null")
     window = MainWindow()
     window.show()
     if args.smoke_test:

@@ -216,6 +216,14 @@ def test_app_main_installs_non_null_window_icon(qapp):
     assert not app.windowIcon().isNull()
 
 
+def test_app_main_smoke_test_fails_when_window_icon_is_null(qapp, monkeypatch):
+    from PySide6.QtGui import QIcon
+
+    monkeypatch.setattr(app_module.icons, "load_app_icon", lambda: QIcon())
+    with pytest.raises(RuntimeError, match="windowIcon"):
+        app_module.main(["--smoke-test"])
+
+
 def test_gui_modules_do_not_import_qtsvg():
     for name in ("app.py", "dialogs.py", "icons.py", "main_window.py", "strings.py", "theme.py"):
         path = ROOT / "src" / "imgconv" / "gui" / name

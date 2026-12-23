@@ -33,7 +33,8 @@ T-GUI-10 (FR-27, AC-43, ADR-33): ``--target`` 默认 ``all``, 同时产出 CLI
   ``resources/png/`` 的 16/32/48/64/128/256 六档 PNG 到
   ``dist/imgconv-gui/resources/png/``(不复制 512/1024);
 - GUI 冒烟: 复制到无 Python 临时目录, ``QT_QPA_PLATFORM=offscreen`` 执行
-  ``imgconv-gui --smoke-test``, 断言退出 0、无内嵌模型、六档 PNG、运行时
+  ``imgconv-gui --smoke-test``, 断言退出 0(应用内断言
+  ``QApplication.windowIcon()`` 非空)、无内嵌模型、六档 PNG、运行时
   依赖清单含 PySide6 且不含 paddlepaddle/paddleocr。
 
 用法:
@@ -892,8 +893,8 @@ def run_gui_smoke(app_dir: Path) -> None:
                 f"GUI 冒烟失败(exit={completed.returncode}):\n"
                 f"{completed.stdout}\n{completed.stderr}"
             )
-        # 注: QApplication.windowIcon() 非空断言由 app.py --smoke-test 在
-        # T-GUI-13/T-GUI-11 收口(资源缺失时仅告警不失败); 本阶段校验六档
+        # 注: app.py --smoke-test 在 T-GUI-11 起断言 QApplication.windowIcon()
+        # 非空(资源缺失时抛出 RuntimeError 使退出码非 0); 本阶段另校验六档
         # PNG 资源存在并保证无内嵌模型/依赖清单合规。
 
 

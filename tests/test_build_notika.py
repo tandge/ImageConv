@@ -446,7 +446,7 @@ def test_run_smoke_requires_copyright_notice_on_convert_stderr(tmp_path, monkeyp
     def make_exe(omit_jpg: bool, omit_pdf: bool):
         def fake_run_exe(exe, args, env, cwd):
             if args == ["--version"]:
-                return _ok(stdout=f"1.3.0\n{COPYRIGHT_NOTICE}\n")
+                return _ok(stdout=f"1.4.0\n{COPYRIGHT_NOTICE}\n")
             if args == ["--help"]:
                 return _ok(stdout=f"usage: imgconv [--ocr]\n{COPYRIGHT_NOTICE}\n")
             out = Path(args[args.index("-o") + 1])
@@ -561,7 +561,7 @@ def test_run_smoke_happy_path_and_failure_detection(tmp_path, monkeypatch):
     def fake_run_exe(exe, args, env, cwd):
         calls.append(args)
         if args == ["--version"]:
-            return _ok(stdout=f"1.3.0\n{COPYRIGHT_NOTICE}\n")
+            return _ok(stdout=f"1.4.0\n{COPYRIGHT_NOTICE}\n")
         if args == ["--help"]:
             return _ok(stdout=f"usage: imgconv [--ocr]\n{COPYRIGHT_NOTICE}\n")
         out = Path(args[args.index("-o") + 1])
@@ -580,7 +580,7 @@ def test_run_smoke_happy_path_and_failure_detection(tmp_path, monkeypatch):
 
     # --version missing copyright notice -> smoke fails
     def bad_version_exe(exe, args, env, cwd):
-        return _ok(stdout="1.3.0\n") if args == ["--version"] else _ok()
+        return _ok(stdout="1.4.0\n") if args == ["--version"] else _ok()
 
     monkeypatch.setattr(build_notika, "_run_exe", bad_version_exe)
     with pytest.raises(build_notika.BuildError, match="--version 失败"):

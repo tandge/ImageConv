@@ -65,7 +65,7 @@ _HF_COMMIT = "1cfba2e90fc938db55889873735088de210cc173"
 _HF_BASE = f"https://huggingface.co/SWHL/RapidOCR/resolve/{_HF_COMMIT}/"
 _MS_BASE = f"https://modelscope.cn/models/RapidAI/RapidOCR/resolve/{_MODEL_REVISION}/"
 
-_USER_AGENT = "imgconv/1.3.0 (+https://github.com/tandge/ImageConv)"
+_USER_AGENT = "imgconv/1.4.0 (+https://github.com/tandge/ImageConv)"
 _DOWNLOAD_TIMEOUT = 60.0
 _CHUNK_SIZE = 64 * 1024
 
