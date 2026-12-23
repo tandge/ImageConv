@@ -317,7 +317,9 @@ def test_real_onnx_orientation_on_rendered_text(make_ocr_document, degrees):
     import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
 
     model_dir = _local_ch_model_dir()
-    src, _snippets = make_ocr_document()
+    # ASCII-only page: deterministic across platform fonts (Linux CI images
+    # have no CJK font and would otherwise render tofu boxes).
+    src, _snippets = make_ocr_document(with_cjk=False)
     with Image.open(src) as img:
         upright = img.convert("RGB")
     rotated = upright if degrees == 0 else upright.transpose(_ROTATE[degrees])

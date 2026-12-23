@@ -660,7 +660,13 @@ def make_perspective_photo(tmp_path: Path) -> Callable[..., Path]:
 
 
 def _find_system_font(cjk: bool = False) -> str | None:
-    """Locate a system TTF/TTC for runtime OCR sample rendering (no binaries)."""
+    """Locate a system TTF/TTC for runtime OCR sample rendering (no binaries).
+
+    ``cjk=True`` only ever returns a CJK-capable font: falling back to a Latin
+    font (e.g. DejaVu) would render CJK text as tofu boxes that OCR cannot
+    recognise, while the fixture's contract is to switch to its ASCII page
+    whenever no CJK font exists.
+    """
     override = os.environ.get("IMGCONV_TEST_FONT")
     candidates: list[str] = [override] if override else []
     if sys.platform == "win32":
@@ -672,7 +678,8 @@ def _find_system_font(cjk: bool = False) -> str | None:
                 str(windir / "simsun.ttc"),
                 str(windir / "NotoSansSC-VF.ttf"),
             ]
-        candidates.append(str(windir / "arial.ttf"))
+        else:
+            candidates.append(str(windir / "arial.ttf"))
     elif sys.platform == "darwin":
         if cjk:
             candidates += [
@@ -680,10 +687,11 @@ def _find_system_font(cjk: bool = False) -> str | None:
                 "/System/Library/Fonts/STHeiti Light.ttc",
                 "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             ]
-        candidates += [
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-        ]
+        else:
+            candidates += [
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ]
     else:
         if cjk:
             candidates += [
@@ -691,10 +699,11 @@ def _find_system_font(cjk: bool = False) -> str | None:
                 "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
                 "/usr/share/fonts/truetype/arphic/uming.ttc",
             ]
-        candidates += [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ]
+        else:
+            candidates += [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ]
     return next((path for path in candidates if Path(path).is_file()), None)
 
 
