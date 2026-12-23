@@ -36,12 +36,25 @@ import pytest
 from PIL import Image
 
 from imgconv.cli.main import main
+from imgconv.core import scanops
 from imgconv.core.errors import OcrError
 from imgconv.core.ocrops import (
     default_ocr_cache_dir,
     get_ocr_engine,
     resolve_ocr_model_dir,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_ocr_orientation(monkeypatch):
+    """Synthetic bar pages carry no text: orient=auto stays an offline no-op."""
+
+    class _NoTextEngine:
+        def detect_orientation(self, _img):
+            return None
+
+    monkeypatch.setattr(scanops, "get_ocr_engine", lambda *_args, **_kwargs: _NoTextEngine())
+
 
 #: PRD v1.5 NFR-01 M5 budgets, seconds.
 A4_BUDGET_S = 10.0

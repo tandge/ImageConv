@@ -307,7 +307,9 @@ class ProcessTask(QRunnable):
     do not stop the batch.  The processed thumbnail is built in the worker
     and returned with ``item_done`` so the grid refresh needs no second
     decode.  Zero-argument construction stays valid for the T-GUI-01
-    skeleton compatibility test.
+    skeleton compatibility test.  ``ocr_lang`` / ``ocr_model_dir`` select
+    the served OCR model directory for ``orient=auto`` (its det+cls ONNX
+    orientation detector); defaults match core's ``--ocr-lang`` / cache.
     """
 
     def __init__(
@@ -319,6 +321,8 @@ class ProcessTask(QRunnable):
         max_edge: int | None = None,
         signals: TaskSignals | None = None,
         cancel_event: threading.Event | None = None,
+        ocr_lang: str = "ch",
+        ocr_model_dir: Path | str | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -332,6 +336,8 @@ class ProcessTask(QRunnable):
         self.max_edge = max(1, int(max_edge))
         self.signals = signals if signals is not None else TaskSignals()
         self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+        self.ocr_lang = str(ocr_lang or "ch")
+        self.ocr_model_dir = None if ocr_model_dir is None else Path(ocr_model_dir)
 
     def cancel(self) -> None:
         """Request cancellation at the next file boundary (window close)."""
@@ -362,7 +368,11 @@ class ProcessTask(QRunnable):
             if self.cancelled:
                 cancelled = True
                 break
-            opts = opts_from_params(self.params)
+            opts = replace(
+                opts_from_params(self.params),
+                ocr_lang=self.ocr_lang,
+                ocr_model_dir=self.ocr_model_dir,
+            )
             page = None
             try:
                 page, steps = prepare_page(target.source_path, opts)

@@ -3,7 +3,8 @@
 Covers platform cache paths, offline ``--ocr-model-dir`` validation (never
 touches the network), ``.part`` + SHA-256 atomic downloads, mirror fallback,
 DB post-processing / coordinate mapping / 180 deg cls / CTC decoding / empty
-filtering, CPU thread capping, and the process-wide engine singleton.
+filtering, det+cls coarse orientation voting (0/90/180/270), CPU thread
+capping, and the process-wide engine singleton.
 
 Every model/session/HTTP interaction is mocked at runtime; no binaries are
 committed and no test touches the real network.
@@ -25,7 +26,9 @@ from PIL import Image, ImageDraw
 from imgconv.core import ocrops
 from imgconv.core.errors import OcrError, ParamError
 from imgconv.core.ocrops import (
+    ORIENTATION_MIN_CONFIDENCE,
     OcrEngine,
+    OrientationGuess,
     TextBox,
     default_ocr_cache_dir,
     get_ocr_engine,
@@ -490,3 +493,94 @@ def test_vertical_strip_and_3d_det_output(fake_ort, tmp_path):
     boxes = engine.recognize(img)
     assert len(boxes) == 1
     assert boxes[0].text == "Hello 世界"
+
+
+# --- PaddlePaddle ONNX coarse orientation (det geometry + cls flip) ----------
+
+
+def _det_rects(rects: list[tuple[float, float, float, float]]):
+    """Fake det handler marking fractional ``(top, left, bottom, right)`` rects."""
+
+    def _handler(x: np.ndarray) -> np.ndarray:
+        prob = np.zeros((1, 1, x.shape[2], x.shape[3]), dtype=np.float32)
+        height, width = x.shape[2], x.shape[3]
+        for top, left, bottom, right in rects:
+            prob[
+                :,
+                :,
+                int(top * height) : int(bottom * height),
+                int(left * width) : int(right * width),
+            ] = 0.95
+        return prob
+
+    return _handler
+
+
+@pytest.mark.parametrize(
+    ("rect", "cls_output", "expected_angle"),
+    [
+        ((0.1, 0.1, 0.2, 0.8), [[0.99, 0.01]], 0),
+        ((0.1, 0.1, 0.2, 0.8), [[0.01, 0.99]], 180),
+        ((0.1, 0.2, 0.8, 0.28), [[0.99, 0.01]], 270),
+        ((0.1, 0.2, 0.8, 0.28), [[0.01, 0.99]], 90),
+    ],
+)
+def test_engine_detect_orientation_maps_box_axis_and_cls_flip(
+    fake_ort, tmp_path, rect, cls_output, expected_angle
+):
+    _FakeSession.handlers["det.onnx"] = _det_rects([rect])
+    _FakeSession.handlers["cls.onnx"] = np.array(cls_output, dtype=np.float32)
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
+    guess = engine.detect_orientation(Image.new("RGB", (200, 200), "white"))
+    assert isinstance(guess, OrientationGuess)
+    assert guess.angle == expected_angle
+    assert guess.boxes == 1
+    assert guess.confidence == pytest.approx(0.99)
+
+
+def test_engine_detect_orientation_returns_none_without_text_or_valid_boxes(fake_ort, tmp_path):
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
+    blank = Image.new("RGB", (300, 200), (240, 240, 240))
+    assert engine.detect_orientation(blank) is None
+    assert _session_for(fake_ort, "cls.onnx").feeds == []
+    assert engine.detect_orientation(Image.new("RGB", (1, 1))) is None
+
+
+def test_engine_detect_orientation_weights_boxes_and_rejects_low_confidence(fake_ort, tmp_path):
+    rects = [(0.1, 0.1, 0.2, 0.6), (0.5, 0.1, 0.6, 0.6)]
+    _FakeSession.handlers["det.onnx"] = _det_rects(rects)
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
+    img = Image.new("RGB", (200, 200), "white")
+
+    # Two agreeing boxes -> both contribute to the count/confidence.
+    _FakeSession.handlers["cls.onnx"] = np.array([[0.8, 0.2]], dtype=np.float32)
+    guess = engine.detect_orientation(img)
+    assert guess is not None
+    assert (guess.angle, guess.boxes) == (0, 2)
+    assert guess.confidence == pytest.approx(0.8)
+
+    # Conflicting boxes split the vote 50/50 -> below the confidence floor.
+    outputs = iter(
+        [np.array([[0.8, 0.2]], dtype=np.float32), np.array([[0.2, 0.8]], dtype=np.float32)]
+    )
+    _FakeSession.handlers["cls.onnx"] = lambda _tensor: next(outputs)
+    assert engine.detect_orientation(img) is None
+
+    # One barely-confident box is still filtered by the minimum share.
+    _FakeSession.handlers["det.onnx"] = _det_rects([rects[0]])
+    _FakeSession.handlers["cls.onnx"] = np.array(
+        [[ORIENTATION_MIN_CONFIDENCE - 0.05, 1.0 - ORIENTATION_MIN_CONFIDENCE + 0.05]],
+        dtype=np.float32,
+    )
+    assert engine.detect_orientation(img) is None
+
+
+def test_engine_detect_orientation_wraps_runtime_errors_as_ocr_error(fake_ort, tmp_path):
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
+
+    def _boom(_x):
+        raise RuntimeError("orientation det exploded")
+
+    _FakeSession.handlers["det.onnx"] = _boom
+    with pytest.raises(OcrError, match="方向检测异常"):
+        engine.detect_orientation(Image.new("RGB", (100, 80), "white"))

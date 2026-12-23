@@ -34,10 +34,13 @@ coexistence segfaults inside libheif (T-024 delivery note).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from PIL import Image
 
+from imgconv.core.errors import OcrError
+from imgconv.core.ocrops import get_ocr_engine
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha
 
 if TYPE_CHECKING:
@@ -72,18 +75,8 @@ StepStatus = Literal["applied", "skipped", "detect-failed", "no-op"]
 DESKEW_MAX_ANGLE = 20.0
 
 # --- detection tuning (thresholds; see the T-024 delivery notes) ---------------
-#: Orientation: minimum row/column ink-variance ratio to trust the text axis.
-_ORIENTATION_AXIS_RATIO = 1.6
-#: Orientation: ink centroid must sit this far from the axis centre (fraction).
-_ORIENTATION_MARGIN = 0.04
-#: Orientation fallback (Issue #73): when the ink centroid sits near the axis
-#: centre (e.g. a centered poem/screenshot whose long lower lines balance the
-#: short title line), the leading-vs-trailing blank margin difference decides
-#: 0 vs 180 / 90 vs 270.  The difference must reach this fraction of the axis.
-_ORIENTATION_MARGIN_DELTA = 0.04
-#: Orientation fallback: a profile row/column counts as ink-bearing when its
-#: ink reaches this fraction of the peak profile value (ignores edge noise).
-_ORIENTATION_PROFILE_INK_FRACTION = 0.02
+#: Orientation auto uses the locked PP-OCRv4 mobile ONNX det+cls models
+#: (ocrops): text-box geometry picks the axis, the cls model picks the flip.
 #: Deskew: best variance must beat the 0-degree variance by this factor.
 _DESKEW_MIN_IMPROVE = 1.15
 #: Deskew: tilts below this many degrees are not worth a resampling rotation.
@@ -355,96 +348,53 @@ _PIL_ROTATE = {
 }
 
 
-def _margin_direction(profile: np.ndarray) -> bool | None:
-    """Return True when ink starts nearer the leading edge, False for trailing.
+def _detect_orientation(
+    img: Image.Image, ocr_lang: str = "ch", ocr_model_dir: Path | None = None
+) -> tuple[int, str] | None:
+    """Classify a text document's orientation with PaddlePaddle OCR ONNX.
 
-    ``None`` when the leading and trailing blank margins are too close to
-    call (symmetric layout) or the profile carries no ink.  Only rows/columns
-    reaching a small fraction of the peak count as ink-bearing so isolated
-    scanner/compression specks at the page edge do not skew the margins.
+    The locked PP-OCRv4 mobile ``det`` + ``cls`` sessions (ocrops) inspect
+    the detected text boxes: box geometry tells horizontal text (0/180)
+    from vertical text (90/270), the cls classifier tells upright from
+    upside down, and weighted box votes produce a four-way correction.
+    Returns ``(degrees, why)`` with degrees in ``{0, 90, 180, 270}``, or
+    ``None`` when no text boxes are found / the vote is too uncertain
+    (the caller records ``no-op``).  Model or inference failures surface as
+    :class:`OcrError` for the caller to degrade to ``detect-failed``.
     """
-    import numpy as np  # deferred: see the module docstring
-
-    peak = float(profile.max()) if profile.size else 0.0
-    if peak <= 0:
+    engine = get_ocr_engine(ocr_lang, ocr_model_dir)
+    guess = engine.detect_orientation(img)
+    if guess is None:
         return None
-    threshold = max(1.0, peak * _ORIENTATION_PROFILE_INK_FRACTION)
-    active = np.flatnonzero(profile >= threshold)
-    length = len(profile)
-    start_margin = float(active[0]) / length
-    end_margin = float(length - 1 - active[-1]) / length
-    if end_margin - start_margin >= _ORIENTATION_MARGIN_DELTA:
-        return True
-    if start_margin - end_margin >= _ORIENTATION_MARGIN_DELTA:
-        return False
-    return None
+    why = f"OCR 文字方向检测: 文字框 {guess.boxes} 个,置信度 {guess.confidence:.2f}"
+    return guess.angle, why
 
 
-def _detect_orientation(img: Image.Image) -> tuple[int, str] | None:
-    """Classify the document orientation; returns the CCW correction angle.
-
-    Returns ``(degrees, why)`` with degrees in {0, 90, 180, 270}, or ``None``
-    when neither signal is confident enough (the caller records ``no-op``).
-
-    Signal 1 (axis): horizontal text rows make the row-ink profile much
-    spikier than the column profile; a 90/270 page shows the opposite.
-    Signal 2 (flip): the title/header block sits above the text body, so the
-    ink centroid leans towards the side the original top edge was rotated
-    to -- top-left lean means upright, bottom means 180, left means the
-    page was rotated 90 CCW (fix with 270), right means 270 CCW (fix 90).
-    When the centroid sits near the axis centre (Issue #73: centered poem
-    or screenshot layout), the blank-margin asymmetry supplies the same
-    leading-vs-trailing signal instead of giving up.
-    """
-    import numpy as np  # deferred: see the module docstring
-
-    mask = _ink_mask(img)
-    height, width = mask.shape
-    row = mask.sum(axis=1).astype(np.float64)
-    col = mask.sum(axis=0).astype(np.float64)
-    var_row, var_col = row.var(), col.var()
-    ratio = (var_row + 1.0) / (var_col + 1.0)
-    if ratio < _ORIENTATION_AXIS_RATIO and 1.0 / ratio < _ORIENTATION_AXIS_RATIO:
-        return None
-    if var_row >= var_col:  # horizontal text lines -> 0 or 180
-        profile = row
-        leading_degrees, trailing_degrees = 0, 180
-        start_label, end_label = "上", "下"
-        axis_detail = f"行/列方差比 {ratio:.1f}"
-    else:  # vertical text lines -> 90 or 270
-        profile = col
-        leading_degrees, trailing_degrees = 270, 90
-        start_label, end_label = "左", "右"
-        axis_detail = f"行/列方差比 {1.0 / ratio:.1f}"
-    total = profile.sum()
-    if total <= 0:
-        return None
-    length = len(profile)
-    centre = float((profile * np.arange(length)).sum() / total)
-    if abs(centre - length / 2.0) >= _ORIENTATION_MARGIN * length:
-        if centre < length / 2.0:
-            return leading_degrees, f"{axis_detail},墨水质心偏{start_label}"
-        return trailing_degrees, f"{axis_detail},墨水质心偏{end_label}"
-    leading = _margin_direction(profile)
-    if leading is None:
-        return None
-    if leading:
-        return leading_degrees, f"{axis_detail},墨水质心居中,留白{start_label}小{end_label}大"
-    return trailing_degrees, f"{axis_detail},墨水质心居中,留白{end_label}小{start_label}大"
-
-
-def rotate_orientation(img: Image.Image, mode: str) -> tuple[Image.Image, ScanStep]:
+def rotate_orientation(
+    img: Image.Image,
+    mode: str,
+    *,
+    ocr_lang: str = "ch",
+    ocr_model_dir: Path | None = None,
+) -> tuple[Image.Image, ScanStep]:
     """(2) Coarse orientation: auto-detect 0/90/180/270 or manual (FR-15).
 
-    ``mode="auto"`` runs the detection above; low confidence and "already
-    upright" both come back as ``no-op`` with the input unchanged.
+    ``mode="auto"`` asks the locked PP-OCRv4 mobile ONNX det+cls models
+    (``ocrops``) to judge the text direction; no text, low confidence and
+    "already upright" all come back as ``no-op`` with the input unchanged,
+    while model/inference failures degrade to ``detect-failed`` (ADR-19).
     ``"90"/"180"/"270"`` rotate counter-clockwise without any detection.
     Rotation is an exact transpose (no resampling), alpha included.
     """
     if mode == "auto":
-        detected = _detect_orientation(img)
+        try:
+            detected = _detect_orientation(img, ocr_lang, ocr_model_dir)
+        except OcrError as exc:
+            return img, ScanStep(
+                "orientation", "detect-failed", f"OCR 方向检测失败: {exc.reason or exc}"
+            )
         if detected is None:
-            return img, ScanStep("orientation", "no-op", "方向检测低置信度,未旋转")
+            return img, ScanStep("orientation", "no-op", "OCR 未检测到可判定方向的文字,未旋转")
         degrees, why = detected
         if degrees == 0:
             return img, ScanStep("orientation", "no-op", f"检测为正向 0°({why})")
@@ -763,7 +713,12 @@ def apply_scan_pipeline(
     steps.append(step)
 
     if opts.orient is not None:
-        img, step = rotate_orientation(img, opts.orient)
+        img, step = rotate_orientation(
+            img,
+            opts.orient,
+            ocr_lang=opts.ocr_lang,
+            ocr_model_dir=opts.ocr_model_dir,
+        )
     else:
         step = ScanStep("orientation", "skipped")
     geometry_applied = geometry_applied or step.status == "applied"
