@@ -718,3 +718,12 @@ def test_ci_workflow_provides_qt_offscreen_runtime_libs_for_linux():
     release_text = _workflow_text()
     for lib in ("libegl1", "libgl1", "libxkbcommon0", "libfontconfig1", "libdbus-1-3"):
         assert lib in _job_block(release_text, "nuitka"), lib
+
+
+def test_release_job_provides_qt_offscreen_runtime_libs_for_linux_gates():
+    """v1.4.0 tag exposed: release job's ci_local stage ③ imports pytest-qt."""
+    block = _job_block(_workflow_text(), "release")
+    assert "python ci_local.py" in block
+    assert "libcairo2-dev" in block and "pkg-config" in block
+    for lib in ("libegl1", "libgl1", "libxkbcommon0", "libfontconfig1", "libdbus-1-3"):
+        assert lib in block, lib
