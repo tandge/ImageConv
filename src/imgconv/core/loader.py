@@ -19,8 +19,21 @@ SUPPORTED_FORMATS: frozenset[str] = frozenset(
     {"BMP", "GIF", "HEIF", "JPEG", "PNG", "SVG", "TIFF", "WEBP"}
 )
 
+#: Pillow format names that are aliases of a supported format.  MPO (Multi-
+#: Picture Object) is what phones and WeChat save for a "multi-picture JPEG":
+#: the primary frame is a regular JPEG and the remaining frames are auxiliary
+#: previews/depth maps.  ImageConv treats it as JPEG so such photos import and
+#: convert like any other JPEG (Issue #71).
+_FORMAT_ALIASES: dict[str, str] = {"MPO": "JPEG"}
+
 #: Registration state of the pillow-heif plugin (ADR-14 idempotence guard).
 _heif_registered = False
+
+
+def _canonical_format(fmt: str | None) -> str:
+    """Return the canonical supported format name for a Pillow format."""
+    upper = (fmt or "").upper()
+    return _FORMAT_ALIASES.get(upper, upper)
 
 
 def register_heif_opener_once() -> None:
@@ -63,7 +76,7 @@ def detect_format(path: Path) -> str | None:
         return "SVG" if looks_like_svg(path) else None
     if not fmt:
         return None
-    fmt = fmt.upper()
+    fmt = _canonical_format(fmt)
     return fmt if fmt in SUPPORTED_FORMATS else None
 
 
@@ -85,12 +98,15 @@ def load_image(path: Path) -> Image.Image:
     register_heif_opener_once()  # ADR-14: HEIC/HEIF needs the pillow-heif plugin
     try:
         with Image.open(path) as img:
-            fmt = (img.format or "").upper()
+            fmt = _canonical_format(img.format)
             if fmt not in SUPPORTED_FORMATS:
                 raise UnsupportedFormatError(
                     path, f"unsupported image format: {img.format or 'unknown'}"
                 )
             img.load()
+            # Expose the canonical format (e.g. MPO -> JPEG) so downstream
+            # format checks see the same name detect_format reported.
+            img.format = fmt
             return img
     except UnidentifiedImageError as exc:
         raise DecodeError(path, f"cannot identify image content: {exc}") from exc

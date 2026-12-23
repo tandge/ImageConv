@@ -455,6 +455,36 @@ def test_import_supported_formats_from_core_including_heic_and_svg(
     assert window.status_bar.total_label.text() == strings.get("status.total", total=len(supported))
 
 
+def test_import_file_accepts_mpo_jpeg_photo(qtbot, tmp_path, make_mpo_image):
+    resources = tmp_path / "resources"
+    resources.mkdir()
+    photo = resources / "book1.jpg"
+    photo.write_bytes(make_mpo_image(size=(48, 32), color=(90, 40, 200)).read_bytes())
+    provider = FakeDialogProvider(files=[photo])
+    window = _window(qtbot, provider)
+    window.actions["menu.import.file"].trigger()
+    _wait_import_done(qtbot, window)
+
+    assert [item.source_path for item in window.image_model.items()] == [photo]
+    assert window.notice_bar.level == "success"
+    assert _failure_lines(window.notice_bar.message_label.text()) == []
+
+
+def test_import_directory_accepts_mpo_jpeg_photo(qtbot, tmp_path, make_mpo_image):
+    resources = tmp_path / "resources"
+    resources.mkdir()
+    photo = resources / "book1.jpg"
+    photo.write_bytes(make_mpo_image(size=(48, 32), color=(90, 40, 200)).read_bytes())
+    provider = FakeDialogProvider(directory=resources)
+    window = _window(qtbot, provider)
+    window.actions["menu.import.dir"].trigger()
+    _wait_import_done(qtbot, window)
+
+    assert [item.source_path for item in window.image_model.items()] == [photo]
+    assert window.notice_bar.level == "success"
+    assert _failure_lines(window.notice_bar.message_label.text()) == []
+
+
 def test_import_does_not_modify_or_add_source_files(qtbot, make_mixed_tree):
     tree = make_mixed_tree()
     before = _snapshot_tree(tree)

@@ -315,6 +315,39 @@ def make_heic_image(tmp_path: Path) -> Callable[..., Path]:
 
 
 @pytest.fixture
+def make_mpo_image(tmp_path: Path) -> Callable[..., Path]:
+    """Factory runtime-encoding a Multi-Picture Object (MPO) JPEG (Issue #71).
+
+    Phone cameras and WeChat save such photos as ``.jpg``; Pillow reports
+    their format as ``MPO`` with the primary image as frame 0 and smaller
+    auxiliary preview/depth frames after it.  Encoded on the fly, no binary
+    fixture is committed.
+    """
+    counter = iter(range(1000))
+
+    def _make_mpo_image(
+        size: tuple[int, int] = (32, 24),
+        color: tuple[int, int, int] = (12, 34, 56),
+        frames: int = 2,
+        extension: str = "jpg",
+    ) -> Path:
+        path = tmp_path / f"mpo_{next(counter)}.{extension}"
+        head = Image.new("RGB", size, color)
+        if frames > 1:
+            aux_size = (max(1, size[0] // 2), max(1, size[1] // 2))
+            extras = [
+                Image.new("RGB", aux_size, ((index * 50) % 256, 90, 140))
+                for index in range(1, frames)
+            ]
+            head.save(path, format="MPO", save_all=True, append_images=extras)
+        else:
+            head.save(path, format="JPEG")
+        return path
+
+    return _make_mpo_image
+
+
+@pytest.fixture
 def make_svg(tmp_path: Path) -> Callable[..., Path]:
     """Factory writing an SVG sample as inline text (T-020, no binaries).
 

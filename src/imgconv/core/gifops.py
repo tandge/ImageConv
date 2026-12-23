@@ -35,15 +35,17 @@ __all__ = [
 TRANSPARENCY_INDEX = 255
 
 #: Pillow reports HEIC/HEIF containers as format ``"HEIF"`` (pillow-heif
-#: plugin, ADR-14).  They are always treated as single-image sources: even a
-#: multi-image container (iPhone Live Photo / burst) decodes to its primary
-#: image only, so ``--frames all`` has no effect on HEIC input.
-_HEIF_FORMATS = frozenset({"HEIF"})
+#: plugin, ADR-14) and phone/WeChat multi-picture JPEGs as ``"MPO"`` (loader
+#: aliases MPO to JPEG, Issue #71).  Both are always treated as single-image
+#: sources: even a multi-image container (iPhone Live Photo / burst, MPO
+#: auxiliary preview/depth frames) decodes to its primary image only, so
+#: ``--frames all`` has no effect on them.
+_SINGLE_IMAGE_FORMATS = frozenset({"HEIF", "MPO"})
 
 
-def _is_heif_container(img: Image.Image) -> bool:
-    """Return True when *img* was decoded as a HEIC/HEIF container."""
-    return (getattr(img, "format", "") or "").upper() in _HEIF_FORMATS
+def _is_single_image_container(img: Image.Image) -> bool:
+    """Return True when *img* is a multi-image container treated as one image."""
+    return (getattr(img, "format", "") or "").upper() in _SINGLE_IMAGE_FORMATS
 
 
 def _acquire(img: Image.Image) -> tuple[Image.Image, bool]:
@@ -74,24 +76,25 @@ def is_animated(img: Image.Image) -> bool:
 
     Safe on images whose backing file has been closed: the file is re-opened
     briefly to count the frames.  In-memory images without frame support are
-    reported as single-frame.  HEIC/HEIF sources are pinned to single-frame
-    (ADR-14: decode takes the primary image only, ``--frames`` ineffective)
-    even though Pillow itself reports multi-image containers as animated.
+    reported as single-frame.  HEIC/HEIF and MPO (multi-picture JPEG)
+    sources are pinned to single-frame (decode takes the primary image only,
+    ``--frames`` ineffective) even though Pillow itself reports multi-image
+    containers as animated.
 
     Raises:
         DecodeError: The source file cannot be re-opened.
     """
     if getattr(img, "fp", None) is not None:
-        if _is_heif_container(img):
-            return False  # ADR-14: HEIC decodes to its primary image only
+        if _is_single_image_container(img):
+            return False  # primary image only: auxiliary frames are ignored
         return bool(getattr(img, "is_animated", False))
     filename = getattr(img, "filename", "")
     if not filename:
         return False
     try:
         with Image.open(filename) as probe:
-            if _is_heif_container(probe):
-                return False  # ADR-14: HEIC decodes to its primary image only
+            if _is_single_image_container(probe):
+                return False  # primary image only: auxiliary frames are ignored
             return bool(getattr(probe, "is_animated", False))
     except (OSError, ValueError) as exc:
         raise DecodeError(filename, f"cannot re-open multi-frame source: {exc}") from exc
