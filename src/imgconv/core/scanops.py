@@ -76,6 +76,14 @@ DESKEW_MAX_ANGLE = 20.0
 _ORIENTATION_AXIS_RATIO = 1.6
 #: Orientation: ink centroid must sit this far from the axis centre (fraction).
 _ORIENTATION_MARGIN = 0.04
+#: Orientation fallback (Issue #73): when the ink centroid sits near the axis
+#: centre (e.g. a centered poem/screenshot whose long lower lines balance the
+#: short title line), the leading-vs-trailing blank margin difference decides
+#: 0 vs 180 / 90 vs 270.  The difference must reach this fraction of the axis.
+_ORIENTATION_MARGIN_DELTA = 0.04
+#: Orientation fallback: a profile row/column counts as ink-bearing when its
+#: ink reaches this fraction of the peak profile value (ignores edge noise).
+_ORIENTATION_PROFILE_INK_FRACTION = 0.02
 #: Deskew: best variance must beat the 0-degree variance by this factor.
 _DESKEW_MIN_IMPROVE = 1.15
 #: Deskew: tilts below this many degrees are not worth a resampling rotation.
@@ -347,6 +355,31 @@ _PIL_ROTATE = {
 }
 
 
+def _margin_direction(profile: np.ndarray) -> bool | None:
+    """Return True when ink starts nearer the leading edge, False for trailing.
+
+    ``None`` when the leading and trailing blank margins are too close to
+    call (symmetric layout) or the profile carries no ink.  Only rows/columns
+    reaching a small fraction of the peak count as ink-bearing so isolated
+    scanner/compression specks at the page edge do not skew the margins.
+    """
+    import numpy as np  # deferred: see the module docstring
+
+    peak = float(profile.max()) if profile.size else 0.0
+    if peak <= 0:
+        return None
+    threshold = max(1.0, peak * _ORIENTATION_PROFILE_INK_FRACTION)
+    active = np.flatnonzero(profile >= threshold)
+    length = len(profile)
+    start_margin = float(active[0]) / length
+    end_margin = float(length - 1 - active[-1]) / length
+    if end_margin - start_margin >= _ORIENTATION_MARGIN_DELTA:
+        return True
+    if start_margin - end_margin >= _ORIENTATION_MARGIN_DELTA:
+        return False
+    return None
+
+
 def _detect_orientation(img: Image.Image) -> tuple[int, str] | None:
     """Classify the document orientation; returns the CCW correction angle.
 
@@ -359,6 +392,9 @@ def _detect_orientation(img: Image.Image) -> tuple[int, str] | None:
     ink centroid leans towards the side the original top edge was rotated
     to -- top-left lean means upright, bottom means 180, left means the
     page was rotated 90 CCW (fix with 270), right means 270 CCW (fix 90).
+    When the centroid sits near the axis centre (Issue #73: centered poem
+    or screenshot layout), the blank-margin asymmetry supplies the same
+    leading-vs-trailing signal instead of giving up.
     """
     import numpy as np  # deferred: see the module docstring
 
@@ -371,24 +407,30 @@ def _detect_orientation(img: Image.Image) -> tuple[int, str] | None:
     if ratio < _ORIENTATION_AXIS_RATIO and 1.0 / ratio < _ORIENTATION_AXIS_RATIO:
         return None
     if var_row >= var_col:  # horizontal text lines -> 0 or 180
-        total = row.sum()
-        if total <= 0:
-            return None
-        centre = float((row * np.arange(height)).sum() / total)
-        if abs(centre - height / 2.0) < _ORIENTATION_MARGIN * height:
-            return None
-        if centre < height / 2.0:
-            return 0, f"行/列方差比 {ratio:.1f},墨水质心偏上"
-        return 180, f"行/列方差比 {ratio:.1f},墨水质心偏下"
-    total = col.sum()
+        profile = row
+        leading_degrees, trailing_degrees = 0, 180
+        start_label, end_label = "上", "下"
+        axis_detail = f"行/列方差比 {ratio:.1f}"
+    else:  # vertical text lines -> 90 or 270
+        profile = col
+        leading_degrees, trailing_degrees = 270, 90
+        start_label, end_label = "左", "右"
+        axis_detail = f"行/列方差比 {1.0 / ratio:.1f}"
+    total = profile.sum()
     if total <= 0:
         return None
-    centre = float((col * np.arange(width)).sum() / total)
-    if abs(centre - width / 2.0) < _ORIENTATION_MARGIN * width:
+    length = len(profile)
+    centre = float((profile * np.arange(length)).sum() / total)
+    if abs(centre - length / 2.0) >= _ORIENTATION_MARGIN * length:
+        if centre < length / 2.0:
+            return leading_degrees, f"{axis_detail},墨水质心偏{start_label}"
+        return trailing_degrees, f"{axis_detail},墨水质心偏{end_label}"
+    leading = _margin_direction(profile)
+    if leading is None:
         return None
-    if centre < width / 2.0:
-        return 270, f"行/列方差比 {1.0 / ratio:.1f},墨水质心偏左"
-    return 90, f"行/列方差比 {1.0 / ratio:.1f},墨水质心偏右"
+    if leading:
+        return leading_degrees, f"{axis_detail},墨水质心居中,留白{start_label}小{end_label}大"
+    return trailing_degrees, f"{axis_detail},墨水质心居中,留白{end_label}小{start_label}大"
 
 
 def rotate_orientation(img: Image.Image, mode: str) -> tuple[Image.Image, ScanStep]:

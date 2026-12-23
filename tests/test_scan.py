@@ -15,11 +15,11 @@ import json
 import shutil
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from imgconv.cli.main import main
 from imgconv.core.batch import run_batch
-from imgconv.core.converter import ConvertOptions, convert_one, iter_pdf_pages
+from imgconv.core.converter import ConvertOptions, convert_one, iter_pdf_pages, prepare_page
 from imgconv.core.scanops import (
     ScanStep,
     _detect_skew_angle,
@@ -124,6 +124,68 @@ def test_correct_perspective_rejects_tiny_images(make_image):
 
 
 # --- AC-25: coarse orientation ------------------------------------------------------
+
+
+def _centered_document_image() -> Image.Image:
+    """Synthetic centered text page with asymmetric blank margins (Issue #73).
+
+    The lower lines get wider so the ink centroid stays near the vertical
+    centre (inside the centroid threshold), while the leading top margin
+    stays much smaller than the trailing bottom margin -- the real-world
+    layout of the reported poem/screenshot sample.  Rendered at 3x and
+    downsampled so Otsu sees anti-aliased ink like a real photo/screenshot.
+    """
+    width, height, scale = 260, 300, 3
+    canvas = Image.new("L", (width * scale, height * scale), 255)
+    draw = ImageDraw.Draw(canvas)
+    line_count = 9
+    last_y = height - 44 - 4
+    for index, y in enumerate(range(8, last_y + 1, max(1, (last_y - 8) // (line_count - 1)))):
+        if index == line_count:
+            break
+        fraction = 0.35 + 0.07 * index
+        left = (width - width * fraction) / 2
+        right = left + width * fraction
+        thickness = 4 + index % 3
+        draw.rectangle(
+            [int(left * scale), int(y * scale), int(right * scale), int((y + thickness) * scale)],
+            fill=0,
+        )
+    return canvas.resize((width, height), Image.Resampling.LANCZOS)
+
+
+@pytest.mark.parametrize("degrees", [0, 90, 180, 270])
+def test_rotate_orientation_auto_centered_document_uses_margin_asymmetry(degrees):
+    # Issue #73: centered content made the centroid test give up (no-op), so
+    # an upside-down page stayed upside down.  Blank margins decide instead.
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    upright = _centered_document_image()
+    rotated = upright if degrees == 0 else upright.transpose(_ROTATE[degrees])
+    out, step = rotate_orientation(rotated, "auto")
+    if degrees == 0:
+        assert step.status == "no-op"
+    else:
+        assert step.status == "applied"
+        expected_correction = {90: 270, 180: 180, 270: 90}[degrees]
+        assert f"检测 {expected_correction}°" in step.detail
+    assert "留白" in step.detail  # exercised the margin fallback
+    assert np.array_equal(np.asarray(out), np.asarray(upright))
+
+
+def test_prepare_page_orient_auto_centered_document_180(tmp_path):
+    # The GUI process/export path shares prepare_page: the upside-down
+    # centered page must come back upright there too.
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    upright = _centered_document_image()
+    src = tmp_path / "180.png"
+    upright.transpose(_ROTATE[180]).save(src, format="PNG")
+    page, steps = prepare_page(src, ConvertOptions(orient="auto"))
+    assert steps is not None
+    assert steps[1].name == "orientation"
+    assert steps[1].status == "applied"
+    assert np.array_equal(np.asarray(page.convert("L")), np.asarray(upright))
 
 
 @pytest.mark.parametrize("degrees", [90, 180, 270])
