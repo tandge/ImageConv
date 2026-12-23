@@ -1,10 +1,10 @@
 # ImageConv
 
-基于 Python Pillow 的命令行图片格式转换工具:BMP / PNG / JPG / WEBP / TIFF / GIF 六种位图格式互相转换,并支持 HEIC / SVG 输入(解码 / 栅格化)与 SVG / PDF 输出(位图嵌入容器 / 单页文档);支持单文件与批量目录处理、质量参数可配置、多图合并 PDF、DPI 输出控制、扫描图片预处理(透视 / 方向 / 纠偏 / 裁边 / 色调 / 灰度黑白)与 OCR 双层可搜索 PDF;提供统一版权声明与 Nuitka onedir 免 Python 分发,全流程由 GitHub Actions 质量门禁 + 本地对等流水线保障。
+基于 Python Pillow 的命令行图片格式转换工具:BMP / PNG / JPG / WEBP / TIFF / GIF 六种位图格式互相转换,并支持 HEIC / SVG 输入(解码 / 栅格化)与 SVG / PDF 输出(位图嵌入容器 / 单页文档);支持单文件与批量目录处理、质量参数可配置、多图合并 PDF、DPI 输出控制、扫描图片预处理(透视 / 方向 / 纠偏 / 裁边 / 色调 / 灰度黑白)与 OCR 双层可搜索 PDF;同时提供基于 PySide6 的桌面端「冰宁扫描助手」(`imgconv-gui`,v1.4.0):批量导入、格式转换、普通/双层 OCR PDF 导出、图像处理、恢复原图、滚轮缩放与拖拽排序;提供统一版权声明与 Nuitka onedir 免 Python 分发,全流程由 GitHub Actions 质量门禁 + 本地对等流水线保障。
 
-- 目标用户:需要批量处理图片的开发者、设计师、内容运营人员
+- 目标用户:需要批量处理图片的开发者、设计师、内容运营人员,以及需要整理扫描件的桌面用户
 - 运行环境:Python >= 3.10,< 3.13(示例实测于 Python 3.11;Pillow >= 10.2, < 12.0 随安装自动带上)
-- 当前版本:1.3.0
+- 当前版本:1.4.0(桌面 GUI 首发;CLI 能力与 64 个有向转换组合保持兼容)
 
 ## 1. 格式支持矩阵
 
@@ -56,25 +56,32 @@ pip install -e ".[dev]"
 **方式二:从 GitHub Release 下载 wheel 安装**
 
 ```bash
-pip install imgconv-1.3.0-py3-none-any.whl
+pip install imgconv-1.4.0-py3-none-any.whl
 ```
 
 **方式三:从 GitHub Release 下载源码包(sdist)安装**
 
 ```bash
-pip install imgconv-1.3.0.tar.gz
+pip install imgconv-1.4.0.tar.gz
 ```
 
-**方式四:从 GitHub Release 下载 Nuitka onedir 压缩包(免 Python 环境,v1.3.0)**
+**方式四:从 GitHub Release 下载 Nuitka onedir 压缩包(免 Python 环境,v1.4.0)**
 
-Release 附件提供三平台(Python 3.11 构建)的独立可执行目录压缩包,命名规则 `imgconv-<version>-<os>-<arch>.zip`(如 `imgconv-1.3.0-windows-x64.zip`、`imgconv-1.3.0-linux-x64.zip`、`imgconv-1.3.0-macos-x64.zip`):
+Release 附件提供三平台(Python 3.11 构建)的独立可执行目录压缩包,CLI 与桌面端分别命名:
+
+- CLI:`imgconv-<version>-<os>-<arch>.zip`(如 `imgconv-1.4.0-windows-x64.zip`、`imgconv-1.4.0-linux-x64.zip`、`imgconv-1.4.0-macos-x64.zip`)
+- 桌面端「冰宁扫描助手」:`imgconv-gui-<version>-<os>-<arch>.zip`(如 `imgconv-gui-1.4.0-windows-x64.zip`、`imgconv-gui-1.4.0-linux-x64.zip`、`imgconv-gui-1.4.0-macos-x64.zip`)
 
 ```bash
-unzip imgconv-1.3.0-windows-x64.zip
+unzip imgconv-1.4.0-windows-x64.zip
 imgconv/imgconv.exe --version    # Linux/macOS: imgconv/imgconv --version
+
+unzip imgconv-gui-1.4.0-windows-x64.zip
+imgconv-gui/imgconv-gui.exe      # Linux/macOS: imgconv-gui/imgconv-gui
 ```
 
 - onedir 默认内置 OCR 推理库(onnxruntime / OpenCV),解压即用,**绝不内嵌任何 OCR 模型文件**(`.onnx` / `.pdmodel` / `.pdiparams`),也不包含 Python 运行时与虚拟环境。
+- GUI onedir 另含 PySide6 运行时与 `resources/png/` 六档(16/32/48/64/128/256)应用图标资源;`--smoke-test` 可在无显示器环境(`QT_QPA_PLATFORM=offscreen`)自检启动并断言 `QApplication.windowIcon()` 非空。
 - 首次使用 `--ocr` 时自动下载锁定版本的 PP-OCRv4 mobile 模型到用户缓存目录(逐文件大小 + SHA-256 校验;Windows `%LOCALAPPDATA%\imgconv\models\ocr`、macOS `~/Library/Caches/imgconv/models/ocr`、Linux `$XDG_CACHE_HOME/imgconv/models/ocr`,缺省 `~/.cache/imgconv/models/ocr`);
 - 离线环境可用 `--ocr-model-dir <目录>` 指定本地模型目录(需含非空 `det.onnx` / `cls.onnx` / `rec.onnx` / `dict.txt`),不走网络。
 
@@ -82,16 +89,19 @@ imgconv/imgconv.exe --version    # Linux/macOS: imgconv/imgconv --version
 
 ```bash
 imgconv --version
-# 1.3.0
+# 1.4.0
 # Copyright (c) 2026 冰宁科技（北京）有限责任公司, Bingning Technology (Beijing) Co., Ltd. All Rights Reserved.
+
+imgconv-gui          # 启动桌面端「冰宁扫描助手」
 ```
 
 > Windows 提示:若 pip 警告 `The script imgconv.exe is installed in ... which is not on PATH`,请把该 Scripts 目录加入 PATH,或改用 `python -m imgconv...` 所在环境直接运行 `imgconv`。
 
-**运行时依赖说明**:Pillow、pillow-heif(HEIC 解码,v1.1.0 起)、svglib + reportlab(SVG 栅格化,v1.1.0 起)、opencv-python-headless(扫描预处理,v1.2.0 起)、onnxruntime(OCR 推理,v1.3.0 起)。
+**运行时依赖说明**:Pillow、pillow-heif(HEIC 解码,v1.1.0 起)、svglib + reportlab(SVG 栅格化,v1.1.0 起)、opencv-python-headless(扫描预处理,v1.2.0 起)、onnxruntime(OCR 推理,v1.3.0 起)、PySide6(桌面端 GUI,v1.4.0 起)。
 
 - Windows / macOS:全部依赖均有预编译 wheel,`pip install` 直接完成。
-- Linux:svglib 的传递依赖 pycairo 无预编译 wheel(需源码编译),安装前先装系统 Cairo 开发库——Ubuntu/Debian:`sudo apt-get install -y libcairo2-dev pkg-config`(本项目 CI 即此配置);装好后 `pip install` 一次编译,之后运行不再依赖编译环境。opencv-python-headless 各平台均有预编译 wheel,无额外系统依赖(headless 版不带 GUI 组件,服务器环境友好)。
+- Linux:svglib 的传递依赖 pycairo 无预编译 wheel(需源码编译),安装前先装系统 Cairo 开发库——Ubuntu/Debian:`sudo apt-get install -y libcairo2-dev pkg-config`(本项目 CI 即此配置);装好后 `pip install` 一次编译,之后运行不再依赖编译环境。opencv-python-headless 各平台均有预编译 wheel,无额外系统依赖(headless 版不带 GUI 组件,服务器环境友好);无头服务器运行 GUI 冒烟时还需 Qt offscreen 最小运行时库(libegl1/libgl1/libxkbcommon0/libfontconfig1/libdbus-1-3)。
+- PySide6 仅在 `imgconv-gui` 进程导入;CLI(`imgconv`)与 core 不加载任何 Qt 模块(子进程 `sys.modules` 守卫)。
 
 > 说明:不启用任何扫描预处理开关时,opencv 相关代码完全不被加载(延迟导入);同理不启用 `--ocr` 时 onnxruntime / numpy 也不加载,只用基础转换时无需关心这些依赖的加载开销。
 
@@ -264,7 +274,7 @@ imgconv -i pages -o output -f pdf --ocr --pdf-merge             # 批量合并�
 
 ## 4. CLI 参数完整表
 
-以下为 `imgconv --help` 在 v1.3.0 的实际输出(以此为准):
+以下为 `imgconv --help` 在 v1.4.0 的实际输出(与 v1.3.0 的 CLI 参数/帮助文案一致,以此为准):
 
 ```text
 usage: imgconv [-h] [--version] [-i INPUT] [-o OUTPUT]
@@ -377,7 +387,63 @@ imgconv -i only_txt -o txt_out -f png     # 仅非图片文件 -> 全部跳过 -
 - APNG / 动态 WebP 的动画保留(输入时仅取首帧)
 - 从 PyPI 发布安装
 
-## 9. 本地 CI 用法
+## 9. 冰宁扫描助手桌面端(`imgconv-gui`,v1.4.0)
+
+「冰宁扫描助手」是 ImageConv 的本地桌面界面(基于 PySide6,入口 `imgconv-gui`),与 CLI 共用同一套 core 能力:同输入、同选项的导出结果与 CLI/core 像素一致、PDF 页序与文字层一致(NFR-12)。
+
+### 9.1 启动
+
+```bash
+imgconv-gui                                  # 源码安装 / wheel 安装后直接启动
+QT_QPA_PLATFORM=offscreen imgconv-gui --smoke-test   # 无显示器冒烟:断言启动成功且应用图标非空,退出码 0
+```
+
+- 从 Release 的 GUI onedir zip 启动:Windows 运行 `imgconv-gui/imgconv-gui.exe`,Linux/macOS 运行 `imgconv-gui/imgconv-gui`。产物包含 `resources/png/` 六档运行时图标资源(窗口/任务栏图标与「关于」对话框使用),**不内嵌 OCR 模型**;`--smoke-test` 断言 `QApplication.windowIcon()` 非空。
+- GUI 进程才导入 PySide6;CLI(`imgconv`)不加载 Qt,CPU/内存开销与既有行为不变。
+
+### 9.2 界面与操作
+
+主窗口顶部为 NAPS2 风格 5 个业务大按钮(图标+文字,点击展开下拉菜单),右侧另有常驻「关于」按钮(打开模态关于对话框:应用图标、产品名称、版本号与版权声明;Escape/遮罩/「关闭」均可关闭)和「✕」关闭按钮(tooltip「关闭应用」,与系统标题栏关闭按钮一样走标准关闭路径并取消在途任务)。主体为行列网格缩略图列表,空列表时显示空态提示,4 个执行类大按钮的执行项置灰不可用,仅「导入图片」与 OCR 配置项可用。
+
+**导入图片**
+
+- 「导入文件…」:多选支持格式图片(`bmp/png/jpg/jpeg/webp/tif/tiff/gif/heic/heif/svg`),保留选择顺序;损坏文件跳过并提示,GUI 不崩溃。
+- 「导入目录…」:递归扫描子目录,按路径字符串排序追加到列表末尾;非图片/不支持格式跳过并计数;重复导入同一路径(含等价路径)不重复入列。
+- 列表仅保存源路径与处理参数,不常驻全分辨率原图;缩略图异步生成,LRU 缓存有界(默认最多 256 项或约 64MB,先到为准),后台缩略图并发 ≤2。
+
+**格式转换**(输出目录经目录选择器确认,GUI 固定选项与 CLI 等价:质量为 85、白底、首帧、同格式强制重编码)
+
+- 单格式导出:`BMP…/PNG…/JPG…/WEBP…/TIFF…/GIF…/SVG…`,每个选中项(无选中则为全部)在输出目录生成 `<源文件名>.<目标格式>`;同名冲突自动追加 `_1`/`_2`,绝不覆盖已有文件;源文件从不被修改。
+- 普通 PDF:`每张图片单独 PDF…`(单页 PDF,不含文字层)与 `合并为单个 PDF…`(按当前列表顺序合并为 `合并文档.pdf`,页序与列表一致,不含文字层)。
+- 已执行图像处理的项按「当前处理结果」导出,与同参数 CLI/core 输出像素一致。
+
+**双层 PDF(OCR)**(仅导出 PDF)
+
+- `合并为单个 PDF…` 与 `每张图片单独 PDF…`:每页为原图图像层 + 不可见可搜索文字层(`3 Tr`),文字层坐标与最终栅格对齐;空识别计成功,模型/推理异常按单文件失败隔离。
+- OCR 语种为独立复选项:「OCR 语种:中文(ch)」(默认)与「OCR 语种:English(en)」;至少保持一项选中(取消最后一项自动回选);同时勾选时状态栏显示 `OCR: 中文(ch) + English(en)` 并由中文模型覆盖中英混排,仅勾选英文时生效引擎为 `en`。CLI `--ocr-lang` 仍为单语种口径。
+- 模型目录:「指定模型目录…」/「恢复默认模型缓存」会话级切换;未指定时优先 `IMGCONV_OCR_MODEL_DIR` 环境变量,否则使用锁定的 PP-OCRv4 mobile 缓存(首次按需下载并校验 SHA-256)。模型文件不随安装包内嵌。
+
+**图像处理**(非模态面板,作用于选中项或全部)
+
+- 支持透视纠正、旋转(自动检测或 90/180/270)、小角度纠偏(±20°)、去黑边、亮度/对比度(自动或手动 -100..100)、灰度/黑白(同选时以黑白为准)、指定 DPI(1-2400,常用 100/150/200/300/600);DPI 重采样位于管线最后,与 CLI/core 同选项输出像素一致。
+- 长任务在后台串行执行并显示进度,主界面保持响应;检测类步骤失败按规则降级(skip/直通并在徽标与 tooltip 提示),单文件失败不影响其余项。
+- 执行完成后对应网格缩略图立即刷新为处理结果(含尺寸/方向/灰度变化),徽标显示「原图/已处理/已降级/失败/处理中」。
+
+**恢复原图**
+
+- 「恢复选中图片原图」/「恢复全部图片原图」:仅清空处理参数并回到源图,缩略图与后续导出恢复为源图像素;列表顺序与未选中项状态不变,不触碰磁盘源文件。
+
+**缩放、排序、移除与清空**
+
+- 网格区域滚轮整体缩放缩略图:向上放大、向下缩小,列数按窗口宽度重排,单元格宽度限制在 80~400px(默认 160px);缩放不重新解码、不改变数据/处理状态/顺序/导出结果。
+- 拖拽重排:拖动项到指定位置,顺序/缩略图/处理状态随项移动,不修改磁盘源文件名与位置;合并 PDF 页序跟随当前列表顺序。
+- 右键菜单或 Delete 键(网格有焦点且存在选中时)可「移除选中图片」;右键空白处「清空列表」。二者仅移除会话列表项并释放对应缩略图缓存,不删除或修改磁盘源文件;移除/清空后空列表进入禁用执行项状态,再次导入可正常继续使用。
+
+### 9.3 发布附件(v1.4.0)
+
+`tag v1.4.0` 触发 Release 工作流:release job 跑完整四阶段门禁并构建 wheel + sdist;nuitka job 在 ubuntu / windows / macos 三平台(Python 3.11)构建 CLI 与 GUI 两个 onedir,校验无内嵌 OCR 模型、GUI 含 `resources/png/` 六档 PNG 与 `qt.conf`、运行时依赖清单含 PySide6 且无 paddlepaddle/paddleocr,随后在无 Python 干净目录以 `QT_QPA_PLATFORM=offscreen` 执行 `imgconv-gui --smoke-test`;通过后分别打包为 `imgconv-<version>-<os>-<arch>.zip` 与 `imgconv-gui-<version>-<os>-<arch>.zip`(GUI 预算:zip ≤350MB、解压 ≤650MB)。publish job 汇总 wheel、sdist 与三平台 CLI/GUI zip 后一次性创建 GitHub Release(不发布 PyPI)。
+
+## 10. 本地 CI 用法
 
 仓库内置与 GitHub Actions 同源的一键门禁(ADR-07:命令表唯一来源 `ci_local.py`,工作流仅调用它):
 
@@ -385,13 +451,11 @@ imgconv -i only_txt -o txt_out -f png     # 仅非图片文件 -> 全部跳过 -
 python ci_local.py                  # 四阶段全跑:① ruff ② black ③ pytest+覆盖率(≥85%) ④ build 冒烟
 python ci_local.py --fast           # 首个失败阶段后立即停止,后续不再执行
 python ci_local.py --skip-build     # 跳过阶段④(CI 矩阵 job 用于提速;build 冒烟由独立 job 承担)
-python ci_local.py --with-nuitka    # 追加阶段⑤:Nuitka onedir 构建 + 无 Python 干净目录冒烟
+python ci_local.py --with-nuitka    # 追加阶段⑤:Nuitka onedir 构建(CLI+GUI)+ 无 Python 干净目录冒烟
 ```
 
-行为:默认跑完全部阶段不中断;逐阶段输出 ✅/❌ 与失败详情;结束打印汇总表;任一阶段失败则退出码非 0。阶段④为构建冒烟:`python -m build --wheel` → 安装至临时 venv → `imgconv --version`。阶段⑤(`--with-nuitka`,可选)执行 `python build_notika.py --clean --smoke`,产物位于 `dist/imgconv/`(Windows 含 `imgconv.exe`,Linux/macOS 为 `imgconv`),冒烟自动查找本地 OCR 模型(`--model-dir` > `IMGCONV_OCR_MODEL_DIR` > `build/ocr_models/ch|en` > 用户缓存)。
-
-`tag v*` 推送触发 Release 工作流:release job 跑完整四阶段门禁并构建 wheel + sdist;nuitka job 在 ubuntu / windows / macos 三平台(Python 3.11)构建 onedir,模型经 `actions/cache`(key 为锁定模型清单的 SHA-256)按需准备并通过 `--ocr-model-dir` 传入干净目录冒烟,校验产物不内嵌模型文件后打包为 `imgconv-<version>-<os>-<arch>.zip`;publish job 汇总 wheel、sdist 与三平台 zip 后一次性创建 GitHub Release(不发布 PyPI)。
+行为:默认跑完全部阶段不中断;逐阶段输出 ✅/❌ 与失败详情;结束打印汇总表;任一阶段失败则退出码非 0。阶段④为构建冒烟:`python -m build --wheel` → 安装至临时 venv → `imgconv --version`。阶段⑤(`--with-nuitka`,可选)执行 `python build_notika.py --clean --smoke`(默认 `--target all`):先构建 `dist/imgconv/`(CLI)并冒烟,再构建 `dist/imgconv-gui/`(GUI,含 `resources/png/` 六档图标与 `qt.conf`)并以 `QT_QPA_PLATFORM=offscreen` 运行 `imgconv-gui --smoke-test`,最后断言 GUI 产物无内嵌模型、六档图标齐备、运行时依赖清单合规与体积预算;冒烟自动查找本地 OCR 模型(`--model-dir` > `IMGCONV_OCR_MODEL_DIR` > `build/ocr_models/ch|en` > 用户缓存)。pytest 覆盖率门禁包含 `imgconv.gui`(含 `theme.py` 等)且总覆盖率 ≥85%。
 
 ---
 
-本文档对应 v1.3.0;示例命令在 Windows 11 + Python 3.11(Pillow 11.3.0)实测通过,样例图为运行时临时生成。
+本文档对应 v1.4.0;示例命令在 Windows 11 + Python 3.11(Pillow 11.3.0)实测通过,样例图为运行时临时生成。

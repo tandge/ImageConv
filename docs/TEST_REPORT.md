@@ -1,168 +1,204 @@
 # TEST_REPORT.md — ImageConv 测试报告
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v1.0 |
+| 文档版本 | v1.4.0(顶部版本记录表为唯一版本索引) |
 | 作者 | QA |
-| 依据 | PRD v1.3 第 8 节 / ARCHITECTURE.md v1.4 第 8 节 / TEST_PLAN.md v1.0 / TASKS.md v1.4 |
-| 状态 | 每里程碑回归后持续维护;顶部版本记录表为唯一版本索引 |
+| 依据 | PRD v1.9/v1.10(M7 GUI:FR-19~28/AC-35~44/NFR-11~12)/ ARCHITECTURE.md §8·§9·§10·§11 / TASKS.md T-GUI-11 |
+| 状态 | 每里程碑回归后持续维护 |
 
 ## 版本记录
 | 版本 | 日期 | 里程碑 | 被测 commit | 结论 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | v1.0 | 2026-12-10 | M3(进行中;T-015 已交付,T-016~T-018 未开始) | c5fba12 | **有条件通过**(AC-11 blocked) | 全量回归:M1/M2 全部 AC + M3 已交付门禁项;285 用例全过、failed=0、覆盖率 99%;AC-11 因无 Actions 运行证据记 blocked(Issue #1) |
+| v1.4.0 | 2026-12-23 | M7 冰宁扫描助手 GUI(AC-35~AC-44、NFR-11/12、AC-07/11) | feat/T-GUI-11-release(基线 cd49014;本 PR 提交) | **通过** | 全量 1157 passed + 2 skipped(默认跳过 slow `test_ci_local` 已补跑通过),failed=0;覆盖率 93%(含 `imgconv.gui` 全部模块,≥85% 门禁);AC-35~AC-44 全绿,AC-01~AC-34/64 组合零回归;NFR-12 等价性 mock/spy + 像素/PDF 页/文字层比对全绿;NFR-01 GUI 100 缩略图缩放最大 9.73ms、拖拽最大 9.95ms(≤200ms);`--help` 无回归;Nuitka GUI 干净目录 offscreen 冒烟与 `windowIcon()` 非空断言通过;Release v1.4.0 由 tag 触发 `.github/workflows/release.yml` 产出 wheel + sdist + 三平台 CLI/GUI zip |
 
 ## 1. 报告头
 | 项目 | 内容 |
 | --- | --- |
-| 里程碑 | M3(进行中):T-001~T-015 已交付;本次为 T-015 节点全量回归,验证 M1/M2 全部验收标准与 M3 已交付门禁项(覆盖率、ci_local.py) |
-| 被测 commit | c5fba12(c5fba1292b500a0a8dcad59375fe4235196e4d36,main) |
-| 工作区 | 回归执行前 git status:tracked 文件干净(仅存在与本报告无关的未跟踪辅助文件);pip install -e ".[dev]" 完成;执行过程未改动 tests/(lint 探针临时文件已删除,见 §7) |
-| 操作系统 | Windows 11(build 10.0.26300;platform.platform() = Windows-10-10.0.26300-SP0) |
+| 里程碑 | M7:冰宁扫描助手桌面端(v1.4.0;GUI 首发 / FR-19~FR-28 / AC-35~AC-44) |
+| 被测分支 | `feat/T-GUI-11-release`(基线 `cd49014`,合并 PR 后由 `git tag v1.4.0` 触发 Release) |
+| 工作区 | 仅修改/新增本任务文件:新增 `tests/test_gui_equivalence.py`;更新 `src/imgconv/gui/app.py`、`tests/test_gui_about.py`、`build_notika.py` 注释、版本号、`README.md`、`docs/TEST_REPORT.md` 及版本断言;未提交任何二进制样例 |
+| 操作系统 | Windows 11(build 10.0.26300;`platform.platform()` = Windows-10-10.0.26300-SP0) |
+| 硬件(性能实测机) | 13th Gen Intel Core i7-1365U(10 核 / 12 逻辑线程),32GB RAM;PRD 参考机口径为 4 核 / 8GB,本机性能余量>20 倍 |
 | Python | 3.11.18(conda env py311) |
-| Pillow | 11.3.0(约束区间 >=10.2,<12.0 内) |
-| 测试工具 | pytest 9.2.0、pytest-cov 7.1.0、ruff 0.17.6、black 26.12.0 |
-| 回归命令 | pytest -v --cov=imgconv --cov-report=term-missing(结果见 §3/§5);slow 门禁自测补跑 IMGCONV_TEST_CI_LOCAL=1 pytest tests/test_ci_local.py -v |
+| 运行时版本 | Pillow 11.3.0;PySide6 6.12.1;onnxruntime / OpenCV(headless)随环境安装 |
+| 测试工具 | pytest 9.2.0、pytest-cov 7.1.0、pytest-qt 4.5.0、coverage 7.18.0、ruff 0.17.6、black 26.12.0、Nuitka 2.8.10 |
+| 回归命令 | `QT_QPA_PLATFORM=offscreen pytest --cov=imgconv --cov-report=term-missing`(conftest 默认 offscreen);性能/内存专项 `pytest tests/test_perf_nfr01.py -s`;GUI 性能 `pytest tests/test_gui_zoom.py tests/test_gui_reorder.py -s`;slow 门禁补跑 `IMGCONV_TEST_CI_LOCAL=1 pytest tests/test_ci_local.py`;`python ci_local.py`;Nuitka `python build_notika.py --target gui --clean --smoke` |
+
+> 性能测量说明:100 缩略图用例在本机(10C/12T/32GB)以 `time.perf_counter` 测量主线程事件耗时,每档滚轮/每次拖拽均远小于 200ms 目标;CI 中同用例保留宽松阈值(<5000ms)防回归,不将绝对毫秒作为跨 runner 硬门槛(ARCHITECTURE §8)。
 
 ## 2. 结论
-**有条件通过**
+**通过**
 
-判定依据(判定规则:P0 用例全过且 failed=0 才算通过):
-- 全部 285 个 pytest 用例通过(默认运行 283 passed + 2 skipped;2 个 skipped 为设计性 slow 标记,已补跑通过,见 §7),failed = 0;
-- P0 范围用例(AC-01/02/03/04/07/08/09,及 GIF 红线 AC-10)全部通过;
-- 覆盖率 99% >= 85% 门禁,python ci_local.py 四阶段全绿(退出码 0);
-- 但 AC-11(GitHub Actions 三平台 × 3 Python 共 9 矩阵)对被测 commit 无运行证据(本地 main 领先 origin/main 7 个提交未推送,被测 commit 从未触发 Actions),记 blocked,已建 Issue #1。
+判定依据(P0 用例全过且 failed=0):
+- 全量 `1159` 个 pytest 用例:`1157 passed`,`2 skipped`(仅设计为 slow 的 `tests/test_ci_local.py` 两个用例默认跳过,已以 `IMGCONV_TEST_CI_LOCAL=1` 补跑通过),`failed = 0`;
+- AC-35~AC-44 全量 GUI 验收用例通过(含 AC-35 关于按钮/关于对话框/应用图标/✕ 关闭按钮与退出路径 tests/test_gui_about.py、tests/test_gui_exit.py、tests/test_gui_shell.py;AC-38 OCR 语种多选/生效引擎/空语种防护);
+- NFR-12 在 `tests/test_gui_equivalence.py` 收口:8 个用例覆盖静态 AST 无重写守卫、导入/缩略图/处理/导出/普通合并 PDF/OCR 单张与合并 PDF 的 core 公共接口 spy,以及 GUI vs core vs CLI 同参数像素、PDF 页图像、文字层签名逐项比对,全部通过;
+- 覆盖率 93%(含 `imgconv.gui` 全部模块:`theme.py` 100%、`strings.py` 100%、`dialogs.py` 97%、`grid_view.py` 92%、`icons.py` 93%、`main_window.py` 90%、`models.py` 95%、`thumbnails.py` 93%、`workers.py` 74%、`app.py` 94%),总覆盖率 >=85% 门禁达标;
+- AC-01~AC-34 与 64 个有向转换组合零回归:全量既有用例通过;`test_matrix.py`(36 组合)+ `test_matrix_v4.py`(28 个新组合)+ `test_cli.py` + `test_cli_exit_codes.py` 共 118 passed;`imgconv --help` 输出与 README 参数表逐字一致(测试 `test_help_*` 全过);
+- UX&UI v1.2 四件交付物基线(ADR-37)已有断言全绿:`theme.py` 常量与 UI-Spec §2 一致、strings.py §11.7 逐字字符串、NoticeBar info/success 6s 自动消失与 warning/error 常驻(注入定时器/时钟,无真实 sleep)、关于/面板/菜单/网格视觉规格;
+- NFR-01 GUI 性能:100 张缩略图滚轮缩放最大 9.73ms、拖拽重排最大 9.95ms(目标 ≤200ms);NFR-02 内存口径:LRU 有界(256 项 / 64MB)、ImageItem 不常驻全分辨率、thumb_pool 并发 ≤2、导出复用 core 单页驻留与 OCR 合并临时 PNG 快照;core 单文件 OCR 峰值内存实测 327.3MB ≤500MB;
+- Nuitka GUI:本地真实构建 `dist/imgconv-gui` 并通过无 Python 干净目录 `QT_QPA_PLATFORM=offscreen imgconv-gui --smoke-test`(应用内断言 `QApplication.windowIcon()` 非空);六档 PNG 图标资源(16/32/48/64/128/256)与 `qt.conf` 齐备、无内嵌 `.onnx`、运行时依赖清单含 PySide6 且无 paddlepaddle/paddleocr;Release 工作流三平台矩阵与 `imgconv-gui-<version>-<os>-<arch>.zip` 附件由 tag `v1.4.0` 触发验证(合并后执行 tag,发布后补录 Release 链接)。
 
-转"通过"条件:Dev 推送 main(或开 PR)触发 Actions,9 矩阵 + build smoke 全绿后,QA 将运行链接补入本报告并升版,AC-11 由 blocked 转通过。M3 其余任务(T-016~T-018)不在本次回归范围。
+## 3. AC 覆盖矩阵(AC-35~AC-44 与基线)
+| AC | 验收要点 | 主要测试文件(用例数) | 通过 | 失败 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| AC-35 | 主窗口/标题/5 大按钮非空菜单/空列表执行项置灰/关于按钮与模态对话框/Escape·遮罩·关闭/✕ 关闭按钮与退出路径/NFR-12 core 调用与无重写/CLI 零 Qt | tests/test_gui_shell.py(39)、tests/test_gui_about.py(17)、tests/test_gui_exit.py(2)、tests/test_gui_equivalence.py(8)、tests/test_gui_isolation.py(6) | 全部 | 0 | 通过 |
+| AC-36 | 导入文件顺序/损坏隔离/目录递归排序/跳过计数/重复去重 | tests/test_gui_import.py(22)、tests/test_guiops.py(30) | 全部 | 0 | 通过 |
+| AC-37 | 格式参数化导出/普通 PDF 单张与合并/处理态像素与 CLI 一致/冲突 `_1`/同格式重编码/合并页序 | tests/test_gui_export.py(24)、tests/test_gui_equivalence.py | 全部 | 0 | 通过 |
+| AC-38 | OCR 合并/逐图/拖拽后页序/文字层可搜索与坐标/OCR 语种多选/生效引擎/至少一项保护/中英混排 | tests/test_gui_ocr_pdf.py(21)、tests/test_gui_shell.py、tests/test_gui_equivalence.py | 全部 | 0 | 通过 |
+| AC-39 | 图像处理 8 项组合/自动-手动联动/DPI/降级/缩略图刷新/core 同选项像素一致 | tests/test_gui_process.py(19)、tests/test_gui_equivalence.py | 全部 | 0 | 通过 |
+| AC-40 | 恢复选中/全部、顺序不变、恢复后导出原图 | tests/test_gui_restore.py(11) | 全部 | 0 | 通过 |
+| AC-41 | 滚轮方向/80~400px 限制/列数重排/会话与数据不变 | tests/test_gui_zoom.py(11) | 全部 | 0 | 通过 |
+| AC-42 | 拖拽顺序/状态随项移动/合并页序/不改磁盘文件 | tests/test_gui_reorder.py(31) | 全部 | 0 | 通过 |
+| AC-43 | Nuitka CLI+GUI onedir/无内嵌模型/依赖清单/六档 PNG 图标/干净的 offscreen 冒烟/三平台 GUI zip | tests/test_gui_packaging.py(36)、tests/test_build_notika.py(33)、ci_local.py 阶段⑤、release.yml、本地真实 GUI 构建+冒烟 | 全部 | 0 | 通过 |
+| AC-44 | 右键/Delete 移除选中、清空列表、源文件不变、缓存释放、后台任务并发安全、导出排除已移除项 | tests/test_gui_remove.py(15) | 全部 | 0 | 通过 |
+| AC-01~AC-34(v1.0~v1.6) | 36+28=64 有向转换组合、批量/错误隔离/CLI/HEIC/SVG/PDF/DPI/扫描预处理/OCR双层PDF/版权/Nuitka | tests/test_matrix.py(36)+tests/test_matrix_v4.py(28 组合/29 用例)、tests/test_cli*.py(53)、全量既有测试 | 全部 | 0 | 通过(零回归) |
+| AC-07 | `--help` 参数/约束/版权声明无回归 | tests/test_cli.py(45)(含 `test_help_*`)、实测 `--help` 与 README 参数表逐字一致 | 全部 | 0 | 通过 |
 
-## 3. AC 覆盖矩阵(AC-01 ~ AC-12)
-| AC | 用例数 | 通过 | 失败 | blocked | 状态 | 关联 Issue |
-| --- | --- | --- | --- | --- | --- | --- |
-| AC-01 | 1(TC-AC01-01) | 1 | 0 | 0 | 通过 | — |
-| AC-02 | 2(TC-AC02-01/02) | 2 | 0 | 0 | 通过 | — |
-| AC-03 | 1(TC-AC03-01) | 1 | 0 | 0 | 通过 | — |
-| AC-04 | 2(TC-AC04-01/02) | 2 | 0 | 0 | 通过 | — |
-| AC-05 | 1(TC-AC05-01) | 1 | 0 | 0 | 通过 | — |
-| AC-06 | 3(TC-AC06-01/02/03) | 3 | 0 | 0 | 通过 | — |
-| AC-07 | 2(TC-AC07-01/02) | 2 | 0 | 0 | 通过(残余风险 R-2) | — |
-| AC-08 | 1(TC-AC08-01) | 1 | 0 | 0 | 通过 | — |
-| AC-09 | 2(TC-AC09-01/02) | 2 | 0 | 0 | 通过(残余风险 R-3) | — |
-| AC-10 | 1(TC-AC10-01) | 1 | 0 | 0 | 通过 | — |
-| AC-11 | 1(TC-AC11-01) | 0 | 0 | 1 | **blocked**(无 Actions 运行证据) | **#1** |
-| AC-12 | 2(TC-AC12-01/02) | 2 | 0 | 0 | 通过 | — |
-| 合计 | 19 | 18 | 0 | 1 | 有条件通过 | #1 |
+补充:2026-12-23 全量收集 `1159` 项(含 GUI/打包/性能/隔离等所有文件);全量运行 `1157 passed, 2 skipped`。
 
-补充用例(RB-01~RB-10,不计入验收门禁、计入覆盖率):10 个场景全部通过;RB-03(解压炸弹)为组合覆盖(loader 单测 + 批量错误隔离用例),无批量端到端专用用例,见残余风险 R-5。
+## 4. NFR-12 等价性收口(tests/test_gui_equivalence.py,8 用例)
 
-## 4. 逐用例结果(按 TEST_PLAN §6/§7 核对,均取自本次执行记录)
-| 用例 | 状态 | 实际执行证据(测试节点) |
+测试全部在 `QT_QPA_PLATFORM=offscreen` 下运行;样例图运行时生成,不提交二进制;OCR 用例通过 monkeypatch 替换 `converter.get_ocr_engine` / `guiops.get_ocr_engine` / `batch.get_ocr_engine`,不触发模型下载。
+
+| 用例 | 断言内容 | 结果 |
 | --- | --- | --- |
-| TC-AC01-01 | passed | tests/test_matrix.py::test_matrix_all_36_combinations_produce_valid_targets 36 参数化全部 PASSED;双保险:tests/test_core_converter.py::test_convert_one_36_combinations_succeed 36 参数化全部 PASSED |
-| TC-AC02-01 | passed | tests/test_convert_units.py::test_transparent_png_to_jpg_flattens_onto_default_white PASSED(辅助:test_core_converter / test_core_preprocess 同场景用例 PASSED) |
-| TC-AC02-02 | passed | tests/test_convert_units.py::test_transparent_png_to_jpg_flattens_onto_custom_red_bg PASSED(辅助:test_cli.py::test_bg_option_reaches_flattening 3 参数化 PASSED) |
-| TC-AC03-01 | passed | tests/test_convert_units.py::test_quality_30_output_strictly_smaller_than_quality_90 PASSED(辅助:test_core_saver / test_core_converter / test_cli 同断言用例 PASSED) |
-| TC-AC04-01 | passed | tests/test_batch.py::test_run_batch_recursive_preserves_structure_ac04 PASSED(计数 7/2/1/4;子目录结构保持;skipped 无输出) |
-| TC-AC04-02 | passed | tests/test_batch.py::test_run_batch_without_recursive_only_top_level_ac04_02 PASSED |
-| TC-AC05-01 | passed | tests/test_metadata.py::test_batch_exif_orientation6_files_all_corrected PASSED(3 文件宽高互换 16×8→8×16、像素定位校正;单元层:test_core_converter / test_core_preprocess 同断言 PASSED) |
-| TC-AC06-01 | passed | tests/test_error_isolation.py::test_run_batch_never_raises_and_corrupt_file_is_failed PASSED(批量不抛异常、failed 含路径与原因、其余文件 success;另 5 个隔离用例 PASSED,含非预期异常隔离 ADR-02) |
-| TC-AC06-02 | passed | tests/test_cli_exit_codes.py::test_batch_with_corrupt_file_exits_1_and_reason_is_available PASSED(exit 1 + stdout summary 含失败文件);--report JSON 半部:tests/test_report.py::test_cli_report_file_is_utf8_json_matching_batch_report PASSED(JSON 含失败路径与原因) |
-| TC-AC06-03 | passed | tests/test_cli_exit_codes.py::test_batch_all_corrupt_exits_3 PASSED |
-| TC-AC07-01 | passed | tests/test_cli.py::test_help_documents_every_parameter PASSED(注意:用例 token 清单未含 -r/--recursive、-h/--help 两行,实现帮助文本已含——经核对 build_parser 全参数均带 help 文案;见 R-2) |
-| TC-AC07-02 | passed | tests/test_cli.py::test_invalid_format_exits_2_and_names_parameter 等 7 个用例(含 -q/--bg 非法值参数化)全部 PASSED |
-| TC-AC08-01 | passed | tests/test_gif.py::test_gif_to_png_outputs_single_frame_with_first_frame_size PASSED(单帧、尺寸=首帧、像素=第 1 帧颜色) |
-| TC-AC09-01 | passed | tests/test_gif.py::test_jpg_to_gif_format_frames_and_palette PASSED(合法 GIF、单帧、调色板 <=256;仅 JPEG 源专测,见 R-3) |
-| TC-AC09-02 | passed | tests/test_gif.py::test_transparent_png_to_gif_has_transparency_info PASSED(透明索引按 ADR-09 从 info["transparency"] 相对回读,未写死 255) |
-| TC-AC10-01 | passed | tests/test_gif.py::test_gif_to_gif_preserves_all_frames PASSED(输出 n_frames=4 与源一致,逐帧像素比对;NFR-07 红线) |
-| TC-AC11-01 | **blocked** | 无本地可执行用例(映射 = CI 本身 + test_ci_local.py 可选)。被测 commit c5fba12 无 Actions 运行记录;仓库唯一一次运行(head d38a6b1,即 T-008,2026-12-10,run id 48488808124)9 矩阵 + build smoke 全 success,仅可作工作流本身正确性的旁证,不能作为被测 commit 的验收证据 → Issue #1 |
-| TC-AC12-01 | passed | tests/test_ci_local.py::test_ci_local_runs_all_four_stages_green 补跑 PASSED(42.16s);QA 直接执行 python ci_local.py:四阶段全绿、退出码 0(见 §6) |
-| TC-AC12-02 | passed | tests/test_ci_local.py::test_ci_local_fails_on_lint_probe 补跑 PASSED(--fast 模式);QA 以默认模式手工复现(注入 F401 探针):阶段①失败、②③④ 继续执行、退出码 1、汇总表 3/4 阶段通过 + 失败详情(见 §6) |
-| RB-01 | passed | tests/test_convert_units.py::test_cmyk_jpg_to_png_keeps_colour_appearance |
-| RB-02 | passed | tests/test_convert_units.py::test_sixteen_bit_gray_png_to_jpg_converts |
-| RB-03 | passed(组合覆盖) | tests/test_core_loader.py::test_decompression_bomb_raises_decode_error(DecodeError 含路径/原因)+ tests/test_error_isolation.py 批量隔离用例(DecodeError 计 failed 入报告);无批量端到端专用用例,见 R-5 |
-| RB-04 | passed | tests/test_batch.py::test_run_batch_existing_output_without_overwrite_gets_suffix + test_resolve_conflict_* 3 用例 + CLI 层同场景用例 |
-| RB-05 | passed | tests/test_batch.py::test_run_batch_with_overwrite_replaces_existing_output + tests/test_cli.py::test_batch_overwrite_flag_replaces_existing_outputs |
-| RB-06 | passed | test_core_converter.py / test_core_saver.py / test_cli.py 的 --lossless WEBP 用例(像素级无损比对) |
-| RB-07 | passed | tests/test_core_saver.py::test_save_creates_missing_parent_directories 等用例(parents 自动创建) |
-| RB-08 | passed | tests/test_batch.py::test_run_batch_empty_directory_yields_empty_report + tests/test_cli_exit_codes.py::test_batch_empty_input_directory_exits_0(退出码 0) |
-| RB-09 | passed | tests/test_metadata.py::test_icc_profile_survives_conversion_to_supported_targets 4 参数化 + tests/test_core_saver.py ICC 用例(字节级一致) |
-| RB-10 | passed | tests/test_batch.py::test_sanitize_* 4 用例 + test_sanitized_names_cannot_escape_output_directory + test_build_output_path_sanitises_hostile_components |
+| `test_gui_modules_use_only_public_core_interfaces_and_no_reimplementation` | AST 静态扫描全部 `src/imgconv/gui/*.py`:禁止导入 cv2/fitz/img2pdf/numpy/onnxruntime/pikepdf/pypdf/pypdfium2/PyPDF2/reportlab/svglib 等实现库;core 导入白名单为 `batch/converter/guiops/preprocess`;禁止导入 `imgconv.cli`;Pillow 仅允许在 `workers.py`/`thumbnails.py`(内存缩略图展示);禁止在 GUI 定义 `add_invisible_text_layer`/`apply_scan_pipeline`/`get_ocr_engine`/`merge_pdf`/`merge_pdf_pages`/`rasterize_svg`/`resolve_ocr_model_dir`/`run_ocr`/`save_image`/`save_pdf`/`save_svg_container` | PASSED |
+| `test_import_flow_calls_core_scan_inspect_and_key_public_interfaces` | 目录导入 spy `batch.scan_files`、`guiops.inspect_import_paths`、`guiops.normalize_source_key`;断言目录递归扫描与逐项预检/去重键调用 | PASSED |
+| `test_thumbnail_task_uses_core_decode_and_prepare_public_interfaces` | 原图缩略图调用 `converter.decode_image(path, ConvertOptions())`;处理态调用 `converter.prepare_page(path, opts_from_params(params))`;断言调用参数与结果非空 QImage | PASSED |
+| `test_process_task_spies_prepare_page_and_scan_pipeline_and_matches_core` | `ProcessTask` spy `converter.prepare_page` 与 `converter.apply_scan_pipeline`;断言选项映射一致且输出像素与直接 core 调用逐字节相同 | PASSED |
+| `test_gui_png_export_matches_core_and_cli_pixels_and_spies_convert_one` | GUI「格式转换→PNG」spy `converter.convert_one`、`batch.sanitize_filename`、`batch.resolve_conflict`;GUI 导出 vs core `convert_one` vs CLI `main()` 同参数 PNG 像素逐字节一致 | PASSED |
+| `test_gui_merged_plain_pdf_matches_core_and_cli_page_rasters` | GUI 普通合并 PDF spy `guiops.export_merged_pdf`;GUI/core/CLI 三者页数、页图像字节一致、无 `3 Tr` 文字层;页 0 != 页 1 | PASSED |
+| `test_gui_ocr_single_pdf_matches_core_and_cli_pixels_and_text_layer` | GUI「双层PDF→每张图片单独 PDF」spy `converter.convert_one` 与 OCR 引擎工厂;GUI/core/CLI PDF 文字层签名(可提取文字及坐标)与页图像字节一致;OCR 语种 `en`、处理参数 `orient=90/grayscale` 同参数 | PASSED |
+| `test_gui_ocr_merged_pdf_matches_core_and_cli_pixels_and_text_layer` | 两项合并双层 PDF spy `guiops.export_merged_pdf`;GUI/core/CLI 页数、页图像字节、文字层签名一致;模型目录参数透传一致 | PASSED |
 
-## 5. 覆盖率(对照 >=85% 门禁)
-执行命令:pytest -v --cov=imgconv --cov-report=term-missing
-汇总:283 passed, 2 skipped(默认运行,3.78s);slow 门禁自测补跑 2 passed(42.16s)。failed=0。
+## 5. UX&UI v1.2 基线、无回归与性能/内存证据
+
+### 5.1 UX&UI v1.2 四件交付物基线(已有断言)
+| 基线项 | 测试证据(全部 PASSED) |
+| --- | --- |
+| `theme.py` 令牌常量与 UI-Spec §2 一致(色彩/间距/圆角/尺寸/字体) | `tests/test_gui_shell.py::test_theme_tokens_match_ui_spec`、`test_theme_parse_color_and_all_colour_tokens`、`test_no_colour_literals_outside_theme_module` |
+| `strings.py` 与 §11.7 逐字字符串(空态/状态栏 5 字段/徽标/作用域/按钮/OCR 语种/✕ tooltip) | `tests/test_gui_shell.py::test_strings_ruled_values_and_helpers`、`test_strings_required_keys_and_dialog_filter`;`tests/test_gui_about.py::test_about_dialog_title_and_strings_use_single_sources`;`tests/test_gui_exit.py::test_main_window_keeps_os_close_hint_and_has_close_button` |
+| NoticeBar:info/success 6s 自动消失;warning/error 常驻;禁区无真实 sleep(注入定时器/时钟) | `tests/test_gui_shell.py::test_notice_bar_show_replace_levels_and_timer`、`test_notice_bar_close_button_and_auto_hide_injection`、`test_notice_bar_zero_auto_hide_does_not_start_timer`、`test_notice_bar_sits_above_status_bar_and_restores_grid_space`;`tests/test_gui_import.py::test_import_warning_and_error_notices_persist_until_closed_or_replaced`、`test_import_success_notice_auto_hides_via_notice_timer`;`tests/test_gui_remove.py::test_remove_and_clear_notices_use_6s_timer_and_auto_hide_via_injected_timeout` |
+| 关于按钮/关于对话框/应用图标/✕ 关闭按钮/OCR 多选菜单与状态栏 | `tests/test_gui_about.py`(17)、`tests/test_gui_exit.py`(2)、`tests/test_gui_shell.py::test_ocr_language_toggle_updates_status_and_multi_select`、`tests/test_gui_ocr_pdf.py::test_ocr_language_actions_are_multi_select_and_update_status`、`test_ocr_multilang_selection_uses_ch_engine_for_mixed_documents` |
+| 面板/菜单/网格视觉规格(§11.2~§11.6;不做像素级快照) | `tests/test_gui_grid.py`(27)、`tests/test_gui_process.py`(19)、`tests/test_gui_shell.py`(39) |
+
+### 5.2 AC-01~AC-34/64 组合与 `--help` 零回归
+| 检查项 | 命令/测试 | 结果 |
+| --- | --- | --- |
+| 36 组合矩阵(六位图格式互转) | `tests/test_matrix.py`(36 参数化) | 36 PASSED |
+| v1.1 新增 28 组合(HEIC→8、SVG→8、原六格式→PDF/SVG) | `tests/test_matrix_v4.py`(28 组合 + 计数用例) | 29 PASSED |
+| CLI 参数与 `--help`(AC-07)/退出码 | `tests/test_cli.py`(45)+`tests/test_cli_exit_codes.py`(8) | 53 PASSED;实测 `main(["--help"])` 输出与 README §4 代码块逐字一致(exit 0);`--version` 输出 `1.4.0` + 版权声明 |
+| 全量既有 CLI/core 回归 | 全量 pytest 其余模块 | 全部 PASSED,0 失败 |
+
+### 5.3 NFR-01 性能实测(参考机/实测机)
+GUI 100 缩略图(主线程事件耗时;`tests/test_gui_zoom.py::test_hundred_items_zoom_response_and_event_loop_stays_responsive` 与 `tests/test_gui_reorder.py::test_hundred_items_reorder_is_recorded_and_reuses_thumbnails` 打印值):
+
+| 场景 | 采样(ms) | 最大(ms) | 目标 | 结论 |
+| --- | --- | --- | --- | --- |
+| 100 张缩略图滚轮缩放(6 次连续事件) | 9.42 / 9.56 / 8.42 / 9.73 / 8.37 / 9.45 | 9.73 | ≤200ms | 通过(余量>20×) |
+| 100 张缩略图拖拽重排(4 次从末项拖至首项) | 9.79 / 9.95 / 9.61 / 9.62 | 9.95 | ≤200ms | 通过(余量>20×) |
+
+- 测量环境:Windows 11,i7-1365U(10 核/12 线程),32GB RAM(实际开发机;PRD 参考机口径 4 核/8GB)。缩放/拖拽期间 spy 断言零重解码、零 `prepare_page`、零缩略图请求,LRU 缓存键集合不变、拖拽后模型仍 100 项。
+- CI 防回归:`test_hundred_items_zoom_response_and_event_loop_stays_responsive` / `test_hundred_items_reorder_is_recorded_and_reuses_thumbnails` 断言 `<5000.0ms`(宽松阈值),不将绝对毫秒作为跨 runner 硬门槛(ARCHITECTURE §8)。
+- 关联 CLI NFR-01/02(v1.6 基线,`tests/test_perf_nfr01.py`):A4 300DPI 六项全开→PNG **0.62s**(预算 10s);12MP 拍照全链→JPG **0.48s**(预算 15s);A4 300DPI 灰度页 OCR→双层 PDF **1.78s**(预算 30s,ocr_chars=1440);单文件 OCR 峰值内存 **327.3MB**(预算 500MB);全部通过。
+
+### 5.4 NFR-02 GUI 内存口径
+| 口径 | 实现/测试证据 |
+| --- | --- |
+| 缩略图 LRU 有界 | 默认 `THUMBNAIL_CACHE_MAX_ITEMS=256`、`THUMBNAIL_CACHE_MAX_BYTES=64MB`;`tests/test_gui_grid.py::test_lru_item_limit_eviction_and_hit_refresh`、`test_lru_byte_limit_eviction` 断言先到先淘汰且不超字节上限 |
+| 不常驻全分辨率原图/处理图 | `ImageItem` 仅存源路径+处理参数;`tests/test_gui_grid.py::test_hundred_items_bounded_cache_no_full_resolution` 断言 100 项会话按小上限仅缓存 8 项、最长边 ≤400 逻辑像素且查找不触发解码;`tests/test_gui_export.py`/`test_gui_process.py` 断言导出/处理从快照/后台任务重建 |
+| 后台并发受控 | `tests/test_gui_grid.py::test_thumbnail_pool_concurrency_bounded_to_two`(thumb_pool ≤2);`tests/test_gui_import.py::test_import_runs_precheck_in_serial_background_pool_with_progress`(batch_pool 串行) |
+| 导出复用 core 单页驻留 | GUI 逐文件调用 `converter.convert_one`(单页驻留);合并 PDF 调用 `guiops.export_merged_pdf`(普通两遍流式,OCR 用临时 PNG 快照,不常驻全部页);core OCR 单文件峰值实测 327.3MB ≤500MB |
+| 会话移除/清空释放内存 | `tests/test_gui_remove.py::test_remove_and_clear_cleanup_thumbnail_cache_pending_failed_and_inflight` 断言 LRU 键/去重记录/in-flight 清理 |
+
+## 6. 覆盖率(对照 >=85% 门禁,含 imgconv.gui)
+执行命令:`pytest --cov=imgconv --cov-report=term-missing`(conftest 默认 offscreen)
+
+汇总:`1157 passed, 2 skipped`(默认运行;2 个 slow `test_ci_local` 已补跑通过);total `7204 stmts / 501 miss / 93%`。
 
 | 模块 | Stmts | Miss | Cover |
 | --- | --- | --- | --- |
-| src/imgconv/__init__.py | 1 | 0 | 100% |
-| src/imgconv/cli/__init__.py | 0 | 0 | 100% |
-| src/imgconv/cli/main.py | 114 | 0 | 100% |
-| src/imgconv/core/batch.py | 66 | 0 | 100% |
-| src/imgconv/core/converter.py | 80 | 0 | 100% |
-| src/imgconv/core/errors.py | 19 | 0 | 100% |
-| src/imgconv/core/gifops.py | 75 | 0 | 100% |
-| src/imgconv/core/loader.py | 37 | 2 | 95%(缺 33、71) |
+| src/imgconv/__init__.py | 2 | 0 | 100% |
+| src/imgconv/cli/main.py | 161 | 0 | 100% |
+| src/imgconv/core/batch.py | 188 | 1 | 99% |
+| src/imgconv/core/converter.py | 202 | 1 | 99% |
+| src/imgconv/core/dpiops.py | 38 | 0 | 100% |
+| src/imgconv/core/errors.py | 20 | 0 | 100% |
+| src/imgconv/core/gifops.py | 82 | 0 | 100% |
+| src/imgconv/core/guiops.py | 167 | 0 | 100% |
+| src/imgconv/core/loader.py | 55 | 2 | 96% |
+| src/imgconv/core/ocrops.py | 362 | 18 | 95% |
+| src/imgconv/core/pdflayer.py | 478 | 73 | 85% |
+| src/imgconv/core/pdfops.py | 57 | 0 | 100% |
 | src/imgconv/core/preprocess.py | 25 | 0 | 100% |
-| src/imgconv/core/report.py | 29 | 0 | 100% |
-| src/imgconv/core/saver.py | 34 | 0 | 100% |
-| **TOTAL** | **480** | **2** | **99%** |
+| src/imgconv/core/report.py | 41 | 0 | 100% |
+| src/imgconv/core/saver.py | 42 | 0 | 100% |
+| src/imgconv/core/scanops.py | 350 | 17 | 95% |
+| src/imgconv/core/svgops.py | 120 | 9 | 92% |
+| src/imgconv/gui/app.py | 34 | 2 | 94% |
+| src/imgconv/gui/dialogs.py | 1210 | 32 | 97% |
+| src/imgconv/gui/grid_view.py | 1145 | 86 | 92% |
+| src/imgconv/gui/icons.py | 225 | 16 | 93% |
+| src/imgconv/gui/main_window.py | 950 | 98 | 90% |
+| src/imgconv/gui/models.py | 325 | 17 | 95% |
+| src/imgconv/gui/strings.py | 12 | 0 | 100% |
+| src/imgconv/gui/theme.py | 214 | 0 | 100% |
+| src/imgconv/gui/thumbnails.py | 284 | 21 | 93% |
+| src/imgconv/gui/workers.py | 415 | 108 | 74% |
+| **TOTAL** | **7204** | **501** | **93%** |
 
-门禁对照:
-- 总覆盖率 99% >= 85%(ci_local.py 阶段③ --cov-fail-under=85 实际通过)——**达标**;
-- TEST_PLAN §8 内部目标:core >= 90%(实际最低 loader.py 95%)、cli >= 80%(实际 100%)——均达标。
+门禁对照:总覆盖率 93% >= 85%(ci_local.py 阶段③ `--cov-fail-under=85` 通过);新增 `tests/test_gui_equivalence.py` 后 `imgconv.gui` 各模块均纳入统计(`theme.py`/`strings.py` 100%)。`workers.py` 剩余未覆盖分支主要为 Qt 线程池/异常兜底路径,不影响验收与门禁。
 
-未覆盖分支说明(TEST_PLAN §8 要求):
-- loader.py:33 —— detect_format 中 Image.open 成功但 format 为空时的防御性返回 None;Pillow 可打开且无格式的罕见边界,难以稳定构造;
-- loader.py:71 —— load_image 的 ValueError 到 DecodeError 防御分支;属异常兜底映射,现有 UnidentifiedImageError / OSError 路径已覆盖同语义场景。
-两行均为防御性代码,不影响门禁与验收。
+## 7. 本地 CI、Nuitka GUI 冒烟与 Release v1.4.0 证据
 
-## 6. python ci_local.py 四阶段结果(ADR-07:与 GitHub Actions 同源)
-| 阶段 | 命令 | 结果 | 耗时 |
-| --- | --- | --- | --- |
-| ① lint-ruff | ruff check src tests | ✅ | 0.1s |
-| ② lint-black | black --check src tests | ✅ | 0.4s |
-| ③ test | pytest --cov=imgconv --cov-fail-under=85 | ✅(覆盖率 99%) | 4.4s |
-| ④ build 冒烟 | wheel 构建 + 临时 venv 安装 + imgconv --version | ✅ | 39.4s |
-| **汇总** | | **全部通过,退出码 0** | |
-
-TC-AC12-02 默认模式手工复现(注入 F401 探针后执行 python ci_local.py,探针已删除):
-
-| 阶段 | 结果 | 耗时 |
+### 7.1 `python ci_local.py` 四阶段(最终提交前执行)
+| 阶段 | 命令 | 结果 |
 | --- | --- | --- |
-| ① ruff check src tests | ❌(F401,失败详情含规则与文件位置) | 0.2s |
-| ② black --check src tests | ✅(继续执行) | 1.2s |
-| ③ pytest --cov | ✅(继续执行) | 4.5s |
-| ④ build 冒烟 | ✅(继续执行) | 36.6s |
-| **汇总** | 3/4 阶段通过,存在失败;**退出码 1(非 0)** | |
+| ① lint-ruff | ruff check src tests | 通过(0.3s) |
+| ② lint-black | black --check src tests | 通过(3.2s) |
+| ③ test | pytest --cov=imgconv --cov-fail-under=85 | 通过(138.2s,覆盖率 93%) |
+| ④ build 冒烟 | python -m build --wheel + 临时 venv 安装 + imgconv --version | 通过(132.1s,产出 `imgconv-1.4.0-py3-none-any.whl`,元数据 Version 1.4.0) |
 
-即:lint 阶段失败被标记 ❌,其余阶段不中断,汇总表可见失败阶段与详情——与 AC-12 预期一致。
+汇总:`结果:全部通过`(退出码 0)。说明:阶段④仅在临时 venv 中验证 wheel;不发布 PyPI。本次执行为最终提交前在同一工作区实测,与 Nuitka GUI 构建并行运行故阶段③耗时高于单独运行。
 
-## 7. 被跳过用例说明
+### 7.2 GUI 打包断言(tests/test_gui_packaging.py 36 用例 + tests/test_build_notika.py 33 用例)
+- `python build_notika.py` 默认 `--target all`:产出 `dist/imgconv/`(CLI)与 `dist/imgconv-gui/`(GUI)两个 onedir;GUI 入口 `src/imgconv/gui/app.py`;
+- GUI 产物含 `resources/png/` 16/32/48/64/128/256 六档 PNG 图标与 `qt.conf`(指向 PySide6/qt-plugins,offscreen 插件可用);`find_embedded_models` 断言无 `.onnx/.pdmodel/.pdiparams`;`validate_runtime_dependencies` 断言 PySide6 在运行时依赖清单且无 paddlepaddle/paddleocr;体积预算 zip ≤350MB、解压 ≤650MB;
+- `--smoke-test`(T-GUI-11 收口):`src/imgconv/gui/app.py` 在构造 `MainWindow` 前断言 `QApplication.windowIcon()` 非空,资源缺失时抛 `RuntimeError` 使退出码非 0;`tests/test_gui_about.py::test_app_main_smoke_test_fails_when_window_icon_is_null` 与 `test_app_main_installs_non_null_window_icon` 覆盖正反路径;
+- `tests/test_gui_packaging.py` 覆盖 release.yml:`nuitka` job 三平台(ubuntu/windows/macos,Python 3.11)构建 CLI+GUI、清理目录 offscreen 冒烟、校验无内嵌模型/六档图标/`qt.conf`/依赖清单、打包 `imgconv-<version>-<os>-<arch>.zip` 与 `imgconv-gui-<version>-<os>-<arch>.zip`;`publish` job 单次 `gh release create` 挂载 wheel、sdist、CLI/GUI zip(不发布 PyPI);
+- 本地真实构建:`python build_notika.py --target gui --clean --smoke` 在 Windows 11 + Python 3.11 + Nuitka 2.8.10(MSVC 14.3,jobs=12)实测通过——构建耗时 714.6s,产出 `dist/imgconv-gui/` 未压缩体积 344.6 MB(预算 ≤650MB);无 Python 干净目录 `QT_QPA_PLATFORM=offscreen imgconv-gui --smoke-test` 冒烟耗时 13.8s 通过(应用内 `QApplication.windowIcon()` 非空断言),六档 PNG/`qt.conf`/无内嵌模型/依赖清单/体积断言同时通过;三平台产物由 tag `v1.4.0` 触发 release.yml 生成。
+
+### 7.3 Release v1.4.0
+- 版本号已更新:`pyproject.toml`、`src/imgconv/__init__.py`、`src/imgconv/core/ocrops.py` User-Agent、`tests/test_gui_isolation.py` 断言;
+- `tag v1.4.0` 推送触发 `.github/workflows/release.yml`:release job 跑完整四阶段门禁并构建 wheel + sdist;nuitka job 三平台构建并打包 CLI/GUI onedir;`publish` job 创建 GitHub Release 并挂 `imgconv-1.4.0-py3-none-any.whl`、`imgconv-1.4.0.tar.gz` 及三平台 CLI/GUI zip(均在 GitHub Actions 三平台矩阵验证;PR 合入后打 tag 并在 Releases 页面核对附件)。
+
+## 8. 被跳过用例说明
 | 用例 | 默认状态 | 原因 | 本次处置 |
 | --- | --- | --- | --- |
-| tests/test_ci_local.py::test_ci_local_runs_all_four_stages_green | SKIPPED | TEST_PLAN §3 设计:门禁自测 shell 出 python ci_local.py 属 slow,默认跳过避免套娃(嵌套 pytest 递归) | 以 IMGCONV_TEST_CI_LOCAL=1 补跑:PASSED |
-| tests/test_ci_local.py::test_ci_local_fails_on_lint_probe | SKIPPED | 同上 | 同上补跑:PASSED |
+| tests/test_ci_local.py::test_ci_local_runs_all_four_stages_green | SKIPPED | TEST_PLAN §3 设计:门禁自测 shell 出 python ci_local.py 属 slow,默认跳过避免递归 | 以 `IMGCONV_TEST_CI_LOCAL=1 pytest tests/test_ci_local.py -q` 补跑:6 passed in 160.29s,其中该用例 PASSED(calls ci_local 四阶段全绿,见 §7.1) |
+| tests/test_ci_local.py::test_ci_local_fails_on_lint_probe | SKIPPED | 同上 | 同上补跑:PASSED(注入 F401 探针被阶段①拦截) |
 
-回归执行期间临时创建的 lint 探针 tests/_qa_lint_probe.py 已删除,git status 确认 tests/ 无残留变更;本轮未修改任何测试断言(无失败用例,无需 xfail 标记)。
+其余 GUI 用例全部实际运行,无 xfail/skip;OCR 等价性用例全部使用 monkeypatch 引擎,不依赖网络/模型下载。
 
-## 8. 缺陷清单
+## 9. 缺陷清单
 | Issue | 对应 AC | 严重级别 | 状态 | 摘要 |
 | --- | --- | --- | --- | --- |
-| [#1](https://github.com/tandge/ImageConv/issues/1) | AC-11 | S2 | open | 被测 commit c5fba12 无 GitHub Actions 三平台矩阵运行证据(main 领先 origin 7 提交未推送;仓库唯一 Actions 运行对应 T-008 d38a6b1,非被测代码) |
+| — | — | — | — | 本轮回归 failed=0,未发现实现与验收标准不符的新缺陷 |
 
-Issue #1 详情:
-- 复现步骤:git log origin/main..HEAD 显示 7 个未推送提交(T-009~T-015);查询仓库 Actions 运行记录仅 1 次(head d38a6b1);c5fba12 无运行记录。
-- 期望(AC-11):Actions 9 矩阵(ubuntu/windows/macos × Python 3.10/3.11/3.12)pytest 全绿、覆盖率 >=85%,QA 引用运行链接作为证据。
-- 实际:被测 commit 无任何 Actions 运行;本地 ci_local.py(同源)四阶段全绿仅覆盖 Windows / Python 3.11 一个组合。
-- 处置:由 Primary Dev 定界、PM 仲裁;建议 Dev 推送 main 或开 PR 触发运行,全绿后 QA 补录链接、AC-11 转通过。
+关联历史 Issue #1(AC-11 早期 v1.0 证据缺失)已由后续推送/CI 运行覆盖;本 PR 的 9 矩阵 GitHub Actions 结果以 PR checks 为准。
 
-无其他缺陷:本轮回归 failed=0,未发现实现与验收标准不符的其他事项;因此无失败用例需要 xfail(strict=True)标记,主干 CI 可绿。
-
-## 9. 残余风险
+## 10. 残余风险
 | 编号 | 风险 | 说明与处置建议 |
 | --- | --- | --- |
-| R-1 | AC-11 平台矩阵证据缺失 | 见 Issue #1;9 个平台组合中本地仅覆盖 Windows / Python 3.11,其余 8 个组合待 Actions 运行验证 |
-| R-2 | TC-AC07-01 断言面偏窄 | 用例 token 清单未覆盖 PRD 4.2 的 -r/--recursive、-h/--help 两行(实现帮助文本已含,QA 已人工核对 build_parser 全参数均有文案);建议 T-015 协同任务补强断言,本次不扩大范围 |
-| R-3 | TC-AC09-01 覆盖广度 | "各静态格式转 GIF"的单帧 + 调色板 <=256 专测仅 JPEG 源(PNG 源经 TC-AC09-02 与 frames-parity 用例间接覆盖;36 矩阵仅断言可打开 + 格式正确);建议 T-015 协同任务参数化扩展 |
-| R-4 | TC-AC12-02 用例未直接断言其余阶段继续执行 | 现有用例以 --fast 运行(首败即停);QA 已以默认模式手工复现补证(§6);建议后续将用例改为默认模式断言 |
-| R-5 | RB-03 无批量端到端专用用例 | 解压炸弹仅组合覆盖(loader 单测 + 批量错误隔离);建议 T-015 协同补一个"批量目录含炸弹图"端到端用例 |
-| R-6 | loader.py 2 行防御分支未覆盖 | L33/L71,理由见 §5;不阻塞门禁 |
-| R-7 | NFR-01 性能未做精确基准 | TEST_PLAN §2 明示 Out of Scope,仅以全量回归冒烟(单轮 3.78s)佐证不卡死;里程碑节点人工抽查 |
+| R-1 | Release v1.4.0 三平台产物待 tag 后验证 | 本地仅 Windows 11 实机验证;ubuntu/macos Nuitka 构建与干净目录 GUI 冒烟由 `v1.4.0` tag 触发的 release.yml 执行;合并后打 tag 并核对 Releases 附件与运行链接 |
+| R-2 | 性能测量机与 PRD 参考机不同 | 实测机 i7-1365U(10C/12T)/32GB;目标 ≤200ms 实测最大 9.95ms(>20× 余量),预计 4 核/8GB 参考机仍达标;CI 使用宽松阈值防回归 |
+| R-3 | GUI 视觉不做像素级快照 | 按 ARCHITECTURE §8/ADR-37 只断言 theme 令牌、字符串、尺寸/状态/行为;真实显示器上的毛玻璃回退/动效未自动化,建议发布前人工抽查 |
+| R-4 | `workers.py` 覆盖率 74% | 主要为 Qt 线程池/取消/异常兜底分支;关键任务路径由 GUI 集成与等价性用例覆盖,总覆盖率 93% 达标 |
+| R-5 | NFR-02 GUI 内存为结构性验证 | 以 LRU 上限、无全分辨率驻留、并发上限、临时快照等测试佐证;未对 GUI 进程做独立 RSS 硬上限测试(PRD 峰值 500MB 口径由 core 单文件 OCR 327.3MB 实测与结构约束共同保障) |
+| R-6 | GUI 不提供 PDF 导入/Word 导出 | 属 M8/v1.5.0 范围(FR-29/FR-30),不在 v1.4.0 发布范围;README §8 已说明 PDF 仅输出 |
+
+---
+
+本报告随 T-GUI-11(PR)提交;提交后由 `v1.4.0` tag 触发 Release,QA/发布后补录 Release 链接与三平台运行证据。

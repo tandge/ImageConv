@@ -82,7 +82,7 @@ def test_cli_version_subprocess_does_not_load_qt():
     )
     completed = _run(code)
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "1.3.0" in completed.stdout
+    assert "1.4.0" in completed.stdout
 
 
 def test_cli_convert_subprocess_does_not_load_qt(tmp_path: Path):
