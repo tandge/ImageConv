@@ -23,7 +23,7 @@ from PIL import Image
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt
 from PySide6.QtWidgets import QApplication
 
-from imgconv.core import converter, guiops
+from imgconv.core import converter, guiops, scanops
 from imgconv.gui import strings, theme
 from imgconv.gui.main_window import MainWindow
 from imgconv.gui.models import (
@@ -48,6 +48,17 @@ _FORMAT_NAMES = {
     "tiff": "TIFF",
     "gif": "GIF",
 }
+
+
+@pytest.fixture(autouse=True)
+def _stub_ocr_orientation(monkeypatch):
+    """Guard processed ``orient=auto`` thumbnails from downloading OCR models."""
+
+    class _NoTextEngine:
+        def detect_orientation(self, _img):
+            return None
+
+    monkeypatch.setattr(scanops, "get_ocr_engine", lambda *_args, **_kwargs: _NoTextEngine())
 
 
 class FakeDialogProvider:

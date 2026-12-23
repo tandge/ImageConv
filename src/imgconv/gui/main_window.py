@@ -1013,6 +1013,8 @@ class MainWindow(QMainWindow):
             dpr=dpr,
             max_edge=self.thumbnails.max_edge,
             signals=self.process_signals,
+            ocr_lang=self.ocr_lang,
+            ocr_model_dir=self.effective_ocr_model_dir(),
         )
         self._active_process_tasks.append(task)
         self.batch_pool.start(task)

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
 )
 
-from imgconv.core import converter
+from imgconv.core import converter, scanops
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha, normalize_color_mode
 from imgconv.gui import dialogs, strings, theme, workers
 from imgconv.gui.main_window import MainWindow
@@ -48,6 +48,17 @@ from imgconv.gui.workers import (
 )
 
 _TIMEOUT_MS = 8000
+
+
+@pytest.fixture(autouse=True)
+def _stub_ocr_orientation(monkeypatch):
+    """Keep orient=auto offline/deterministic in process-panel tests."""
+
+    class _NoTextEngine:
+        def detect_orientation(self, _img):
+            return None
+
+    monkeypatch.setattr(scanops, "get_ocr_engine", lambda *_args, **_kwargs: _NoTextEngine())
 
 
 # --- helpers -----------------------------------------------------------------
@@ -953,6 +964,39 @@ def test_process_selected_subset_in_model_order_refreshes_only_targets(
 
 
 # --- worker pixels, thumbnails and model transitions -------------------------
+
+
+def test_process_task_forwards_ocr_options_to_orientation_detector(
+    tmp_path, monkeypatch, make_document_page
+):
+    from imgconv.core.ocrops import OrientationGuess
+
+    calls: list[tuple[str, object]] = []
+
+    class _Engine:
+        def detect_orientation(self, _img):
+            return OrientationGuess(angle=0, confidence=1.0, boxes=1)
+
+    def factory(ocr_lang, ocr_model_dir=None):
+        calls.append((ocr_lang, ocr_model_dir))
+        return _Engine()
+
+    monkeypatch.setattr(scanops, "get_ocr_engine", factory)
+    src = make_document_page(seed=9)
+    model_dir = tmp_path / "models"
+    target = ProcessTarget("uid-ocr", 0, src, src.name)
+    task = ProcessTask(
+        [target],
+        ProcessParams(orient="auto"),
+        dpr=1.0,
+        max_edge=4000,
+        ocr_lang="en",
+        ocr_model_dir=model_dir,
+    )
+    items, batch = _run_task_sync(task)
+    assert batch.total == 1 and batch.success == 1
+    assert items[0].status is ItemStatus.PROCESSED
+    assert calls == [("en", model_dir)]
 
 
 def test_process_task_pixels_match_core_and_cli_for_same_options(

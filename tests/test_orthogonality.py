@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from imgconv.core import scanops
 from imgconv.core.converter import (
     FLATTEN_TARGETS,
     ConvertOptions,
@@ -57,6 +58,18 @@ from imgconv.core.svgops import passthrough_svg
 
 #: ADR-19 fixed step order, asserted everywhere steps are inspected.
 STEP_ORDER = ["perspective", "orientation", "deskew", "trim", "tone", "color"]
+
+
+@pytest.fixture(autouse=True)
+def _stub_ocr_orientation(monkeypatch):
+    """Keep orient=auto offline/deterministic: no text detected -> no-op."""
+
+    class _NoTextEngine:
+        def detect_orientation(self, _img):
+            return None
+
+    monkeypatch.setattr(scanops, "get_ocr_engine", lambda *_args, **_kwargs: _NoTextEngine())
+
 
 #: The 8 source formats completing the 64-combination matrix (AC-13).
 SRC_FORMATS = ("BMP", "GIF", "JPEG", "PNG", "TIFF", "WEBP", "HEIC", "SVG")

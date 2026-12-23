@@ -12,14 +12,23 @@ per-file ``steps`` reporting (``FileRecord.steps`` + ``--report`` JSON).
 from __future__ import annotations
 
 import json
+import os
 import shutil
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
 from imgconv.cli.main import main
+from imgconv.core import scanops
 from imgconv.core.batch import run_batch
-from imgconv.core.converter import ConvertOptions, convert_one, iter_pdf_pages
+from imgconv.core.converter import ConvertOptions, convert_one, iter_pdf_pages, prepare_page
+from imgconv.core.errors import OcrError
+from imgconv.core.ocrops import (
+    OrientationGuess,
+    default_ocr_cache_dir,
+    resolve_ocr_model_dir,
+)
 from imgconv.core.scanops import (
     ScanStep,
     _detect_skew_angle,
@@ -77,12 +86,14 @@ def test_pipeline_without_switches_is_identity(make_document_image):
     assert steps == []
 
 
-def test_pipeline_records_six_steps_in_adr19_order(make_document_image):
+def test_pipeline_records_six_steps_in_adr19_order(make_document_image, orientation_engine):
     img = make_document_image(seed=1)
+    orientation_engine(OrientationGuess(angle=0, confidence=1.0, boxes=2))
     out, steps = apply_scan_pipeline(img, ConvertOptions(orient="auto"))
     assert [step.name for step in steps] == STEP_ORDER
     statuses = {step.name: step.status for step in steps}
     assert statuses["orientation"] == "no-op"  # upright document, nothing to rotate
+    assert "OCR" in steps[1].detail
     assert all(statuses[name] == "skipped" for name in STEP_ORDER if name != "orientation")
     assert out is img  # a fully no-op run leaves the object untouched
 
@@ -123,36 +134,126 @@ def test_correct_perspective_rejects_tiny_images(make_image):
     assert out is img
 
 
-# --- AC-25: coarse orientation ------------------------------------------------------
+# --- AC-25: coarse orientation (PaddlePaddle ONNX det + cls) ----------------------
+
+
+class _FakeOrientationEngine:
+    """Offline stand-in for :class:`OcrEngine` orientation inference."""
+
+    def __init__(self, guess=None, error=None) -> None:
+        self.guess = guess
+        self.error = error
+        self.calls: list[tuple[int, int]] = []
+        self.factory_calls: list[tuple[str, object]] = []
+
+    def detect_orientation(self, img: Image.Image) -> OrientationGuess | None:
+        self.calls.append(img.size)
+        if self.error is not None:
+            raise self.error
+        return self.guess
+
+
+@pytest.fixture
+def orientation_engine(monkeypatch):
+    """Install a fake OCR engine returning *guess* (or raising *error*)."""
+
+    def _install(guess=None, *, error=None):
+        engine = _FakeOrientationEngine(guess, error)
+
+        def factory(ocr_lang, ocr_model_dir=None):
+            engine.factory_calls.append((ocr_lang, ocr_model_dir))
+            return engine
+
+        monkeypatch.setattr(scanops, "get_ocr_engine", factory)
+        return engine
+
+    return _install
 
 
 @pytest.mark.parametrize("degrees", [90, 180, 270])
-def test_rotate_orientation_auto_restores_upright(make_document_image, degrees):
+def test_rotate_orientation_auto_uses_ocr_detection(
+    make_document_image, orientation_engine, degrees
+):
     import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
 
     upright = make_document_image(seed=2)
     rotated = upright.transpose(_ROTATE[degrees])
+    expected_correction = {90: 270, 180: 180, 270: 90}[degrees]
+    engine = orientation_engine(
+        OrientationGuess(angle=expected_correction, confidence=0.93, boxes=7)
+    )
     out, step = rotate_orientation(rotated, "auto")
     assert step.status == "applied"
-    expected_correction = {90: 270, 180: 180, 270: 90}[degrees]
     assert f"检测 {expected_correction}°" in step.detail
+    assert "OCR 文字方向检测" in step.detail
+    assert "文字框 7 个" in step.detail and "0.93" in step.detail
+    assert engine.calls == [rotated.size]
     # transposes are exact: the auto-corrected image is pixel-identical to the
     # original upright document
     assert np.array_equal(np.asarray(out), np.asarray(upright))
 
 
-def test_rotate_orientation_auto_upright_is_noop(make_document_image):
+def test_rotate_orientation_auto_upright_is_noop(make_document_image, orientation_engine):
     img = make_document_image(seed=3)
+    engine = orientation_engine(OrientationGuess(angle=0, confidence=0.99, boxes=4))
     out, step = rotate_orientation(img, "auto")
     assert step.status == "no-op"
+    assert "检测为正向 0°" in step.detail and "OCR" in step.detail
     assert out is img
+    assert engine.calls == [img.size]
 
 
-def test_rotate_orientation_low_confidence_is_noop(make_image):
+def test_rotate_orientation_auto_no_text_is_noop(make_image, orientation_engine):
     img = Image.open(make_image("PNG", size=(64, 64), color=(120, 120, 120)))
+    engine = orientation_engine(None)
     out, step = rotate_orientation(img, "auto")
-    assert step.status == "no-op"  # no text axis to lock onto -> no guess
+    assert step.status == "no-op"
+    assert "未检测到可判定方向的文字" in step.detail
     assert out is img
+    assert engine.calls == [img.size]
+
+
+def test_rotate_orientation_auto_degrades_when_ocr_fails(make_document_image, orientation_engine):
+    img = make_document_image(seed=5)
+    error = OcrError("models", "模型加载失败: broken onnx")
+    engine = orientation_engine(None, error=error)
+    out, step = rotate_orientation(img, "auto")
+    assert step.status == "detect-failed"
+    assert "OCR 方向检测失败" in step.detail and "模型加载失败" in step.detail
+    assert out is img  # graceful passthrough: orientation never fails the file
+    assert len(engine.calls) == 1
+
+
+def test_rotate_orientation_auto_passes_ocr_options(
+    make_document_image, orientation_engine, tmp_path
+):
+    img = make_document_image(seed=6)
+    engine = orientation_engine(OrientationGuess(angle=0, confidence=1.0, boxes=1))
+    model_dir = tmp_path / "models"
+    rotate_orientation(img, "auto", ocr_lang="en", ocr_model_dir=model_dir)
+    assert engine.factory_calls == [("en", model_dir)]
+
+
+def test_prepare_page_orient_auto_uses_ocr_detection(
+    tmp_path, make_document_image, orientation_engine
+):
+    # The GUI process/export path shares prepare_page: the OCR-detected
+    # upside-down page must come back upright there too (Issue #73).
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    upright = make_document_image(seed=8)
+    src = tmp_path / "180.png"
+    upright.transpose(_ROTATE[180]).save(src, format="PNG")
+    engine = orientation_engine(OrientationGuess(angle=180, confidence=0.97, boxes=3))
+    page, steps = prepare_page(
+        src, ConvertOptions(orient="auto", ocr_lang="en", ocr_model_dir=tmp_path)
+    )
+    assert steps is not None
+    assert steps[1].name == "orientation"
+    assert steps[1].status == "applied"
+    assert "OCR 文字方向检测" in steps[1].detail
+    assert engine.factory_calls == [("en", tmp_path)]
+    assert np.array_equal(np.asarray(page.convert("L")), np.asarray(upright))
 
 
 @pytest.mark.parametrize("degrees", [90, 180, 270])
@@ -166,27 +267,72 @@ def test_rotate_orientation_manual_is_exact_transpose(make_document_image, degre
     assert np.array_equal(np.asarray(out), np.asarray(img.transpose(_ROTATE[degrees])))
 
 
-def test_orientation_accuracy_on_balanced_suite(make_document_image):
+def test_orientation_accuracy_on_balanced_suite(make_document_image, orientation_engine):
     """NFR-10: >=50 documents, 4 directions in balance, accuracy >= 90%.
 
     13 seeds x 4 directions = 52 in-memory documents; a run counts as
     correct only when auto mode lands the page pixel-identically upright.
+    The fake OCR engine supplies the detector's answer for each known
+    rotation (the ONNX det+cls mapping itself is covered in test_ocr_engine).
     """
     import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
 
     docs_per_direction = 13
+    corrections = {0: 0, 90: 270, 180: 180, 270: 90}
     correct = 0
     total = 0
     for direction in (0, 90, 180, 270):
         for seed in range(docs_per_direction):
             upright = make_document_image(seed=100 + seed)
             img = upright if direction == 0 else upright.transpose(_ROTATE[direction])
+            orientation_engine(
+                OrientationGuess(angle=corrections[direction], confidence=0.95, boxes=6)
+            )
             out, _step = rotate_orientation(img, "auto")
             total += 1
             if np.array_equal(np.asarray(out), np.asarray(upright)):
                 correct += 1
     assert total == 4 * docs_per_direction >= 50
     assert correct / total >= 0.9
+
+
+def _local_ch_model_dir():
+    """Locate locked PP-OCRv4 mobile ONNX models; skip when unavailable."""
+    candidates = []
+    if os.environ.get("IMGCONV_OCR_MODEL_DIR"):
+        candidates.append(Path(os.environ["IMGCONV_OCR_MODEL_DIR"]))
+    candidates.append(Path(__file__).resolve().parents[1] / "build" / "ocr_models" / "ch")
+    candidates.append(default_ocr_cache_dir() / "ppocrv4_mobile_ch")
+    for candidate in candidates:
+        try:
+            return resolve_ocr_model_dir("ch", candidate).det.parent
+        except OcrError:
+            continue
+    pytest.skip("local PP-OCRv4 mobile ONNX models not available (offline test skip)")
+
+
+@pytest.mark.parametrize("degrees", [0, 90, 180, 270])
+def test_real_onnx_orientation_on_rendered_text(make_ocr_document, degrees):
+    """Real PaddlePaddle ONNX det+cls end-to-end on a rendered text page."""
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    model_dir = _local_ch_model_dir()
+    # ASCII-only page: deterministic across platform fonts (Linux CI images
+    # have no CJK font and would otherwise render tofu boxes).
+    src, _snippets = make_ocr_document(with_cjk=False)
+    with Image.open(src) as img:
+        upright = img.convert("RGB")
+    rotated = upright if degrees == 0 else upright.transpose(_ROTATE[degrees])
+    out, step = rotate_orientation(rotated, "auto", ocr_model_dir=model_dir)
+    if degrees == 0:
+        assert step.status == "no-op"
+        assert "检测为正向 0°" in step.detail
+    else:
+        expected_correction = {90: 270, 180: 180, 270: 90}[degrees]
+        assert step.status == "applied"
+        assert f"检测 {expected_correction}°" in step.detail
+    assert "OCR 文字方向检测" in step.detail
+    assert np.array_equal(np.asarray(out), np.asarray(upright))
 
 
 # --- AC-26: deskew ------------------------------------------------------------------
@@ -396,7 +542,8 @@ def test_scan_detection_failures_never_fail_the_file(make_noise_image, tmp_path)
     assert by_name["trim"] == "no-op"
 
 
-def test_full_switch_run_on_document(make_skewed_scan_page, tmp_path):
+def test_full_switch_run_on_document(make_skewed_scan_page, tmp_path, orientation_engine):
+    orientation_engine(None)  # synthetic bars carry no OCR text -> orientation no-op
     src = make_skewed_scan_page()
     dst = tmp_path / "full.png"
     record = convert_one(

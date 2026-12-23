@@ -11,9 +11,12 @@ via ``onnxruntime>=1.17,<2.0``:
 - :class:`OcrEngine` -- one set of det/cls/rec ``InferenceSession``s per
   instance (``CPUExecutionProvider``, ``intra_op_num_threads`` capped at
   ``min(4, cpu_count)``) running DB detection -> 0/180 deg classification ->
-  CRNN recognition + CTC greedy decoding.  No text or low-confidence input
-  returns ``[]`` without raising; model/inference failures raise
-  :class:`~imgconv.core.errors.OcrError` (counted per-file by the caller).
+  CRNN recognition + CTC greedy decoding; :meth:`OcrEngine.detect_orientation`
+  reuses the same det geometry + cls flip to judge a page's coarse
+  0/90/180/270 orientation for the FR-15 ``--orient auto`` step.  No text or
+  low-confidence input returns ``[]`` / ``None`` without raising;
+  model/inference failures raise :class:`~imgconv.core.errors.OcrError`
+  (counted per-file by the caller).
 - :func:`get_ocr_engine` -- process-wide singleton cache keyed by
   ``(ocr_lang, resolved_dir)`` so a batch never reloads the models per image.
 
@@ -43,6 +46,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "TextBox",
+    "OrientationGuess",
     "OcrModelPaths",
     "OcrEngine",
     "default_ocr_cache_dir",
@@ -75,6 +79,13 @@ _DET_MIN_AREA = 4.0
 _READING_ORDER_BUCKET = 10.0
 _CLS_HEIGHT = 48
 _CLS_WIDTH = 192
+#: A detected box taller than this multiple of its width is a vertical text
+#: line (the same aspect rule ``_perspective_crop`` rotates clockwise).
+_VERTICAL_CROP_ASPECT = 1.5
+#: Minimum confidence the winning 90-degree orientation must reach before
+#: ``detect_orientation`` trusts it (winning vote / total box det score,
+#: which folds in box agreement and the cls model's flip confidence).
+ORIENTATION_MIN_CONFIDENCE = 0.6
 _REC_HEIGHT = 48
 _REC_MIN_WIDTH = 48
 _REC_MAX_WIDTH = 1280
@@ -95,6 +106,21 @@ class TextBox:
     points: tuple[tuple[float, float], ...]
     text: str
     score: float
+
+
+@dataclass(frozen=True)
+class OrientationGuess:
+    """Coarse page orientation judged from OCR text boxes.
+
+    ``angle`` is the counter-clockwise correction in ``{0, 90, 180, 270}``
+    that turns the image upright; ``confidence`` is the winning angle's
+    det-weighted cls-confidence share in ``[0, 1]``; ``boxes`` is the
+    number of detected text regions that contributed a vote.
+    """
+
+    angle: int
+    confidence: float
+    boxes: int
 
 
 @dataclass(frozen=True)
@@ -355,6 +381,17 @@ def _order_points(pts: np.ndarray) -> tuple[tuple[float, float], ...]:
     return tuple((float(p[0]), float(p[1])) for p in ordered)
 
 
+def _box_dimensions(points: tuple[tuple[float, float], ...]) -> tuple[int, int]:
+    """Return the ``(width, height)`` of an ordered text-box quadrilateral."""
+    import numpy as np
+
+    pts = np.asarray(points, dtype=np.float32)
+    tl, tr, br, bl = pts
+    width = int(round(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl))))
+    height = int(round(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr))))
+    return width, height
+
+
 def _perspective_crop(
     rgb: np.ndarray, points: tuple[tuple[float, float], ...]
 ) -> np.ndarray | None:
@@ -363,9 +400,7 @@ def _perspective_crop(
     import numpy as np
 
     pts = np.asarray(points, dtype=np.float32)
-    tl, tr, br, bl = pts
-    crop_w = int(round(max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl))))
-    crop_h = int(round(max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr))))
+    crop_w, crop_h = _box_dimensions(points)
     if crop_w < 2 or crop_h < 2:
         return None
     dst = np.array(
@@ -376,7 +411,7 @@ def _perspective_crop(
     crop = cv2.warpPerspective(
         rgb, matrix, (crop_w, crop_h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
     )
-    if crop_h > crop_w * 1.5:  # vertical strip -> horizontal text line
+    if crop_h > crop_w * _VERTICAL_CROP_ASPECT:  # vertical strip -> horizontal text line
         crop = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
     return crop
 
@@ -462,6 +497,26 @@ class OcrEngine:
         )
         return found
 
+    def _classify_crop(self, crop: np.ndarray) -> tuple[bool, float]:
+        """Return ``(upside_down, confidence)`` for one horizontal text crop."""
+        import cv2
+        import numpy as np
+
+        resized = cv2.resize(crop, (_CLS_WIDTH, _CLS_HEIGHT))
+        output = self._cls.run(None, {"x": _normalise_crop(resized)})[0]
+        scores = np.asarray(output, dtype=np.float64).reshape(-1)
+        if scores.size < 2 or not np.isfinite(scores).all():
+            return False, 0.0
+        if scores.min() < 0.0 or abs(float(scores.sum()) - 1.0) > 1e-3:
+            # Some cls exports expose logits; both forms share the argmax.
+            scores = np.exp(scores - scores.max())
+            scores = scores / scores.sum()
+        total = float(scores.sum())
+        if total <= 0.0:
+            return False, 0.0
+        winner = int(scores.argmax())
+        return winner == 1, float(scores[winner] / total)
+
     def _correct_orientation(
         self, crops: list[tuple[tuple[tuple[float, float], ...], np.ndarray]]
     ) -> list[tuple[tuple[tuple[float, float], ...], np.ndarray]]:
@@ -469,12 +524,66 @@ class OcrEngine:
 
         fixed = []
         for points, crop in crops:
-            resized = cv2.resize(crop, (_CLS_WIDTH, _CLS_HEIGHT))
-            output = self._cls.run(None, {"x": _normalise_crop(resized)})[0]
-            if int(output[0].argmax()) == 1:  # 180 deg upside-down text
+            upside_down, _confidence = self._classify_crop(crop)
+            if upside_down:  # 180 deg upside-down text
                 crop = cv2.rotate(crop, cv2.ROTATE_180)
             fixed.append((points, crop))
         return fixed
+
+    def detect_orientation(self, img: Image.Image) -> OrientationGuess | None:
+        """Judge the page's coarse 0/90/180/270 orientation with det + cls.
+
+        Text-box geometry supplies the axis: horizontal boxes mean 0/180,
+        vertical boxes mean 90/270 (``_perspective_crop`` rotates vertical
+        strips clockwise, so its cls result swaps the 90/270 correction).
+        The cls model supplies the flip (upright vs. 180 deg upside down)
+        for every box; each box votes with ``det_score * cls_confidence``
+        and confidence is the winning vote over the total box det score
+        (so both box disagreement and low cls confidence lower it); it
+        must reach :data:`ORIENTATION_MIN_CONFIDENCE`.
+
+        Returns ``None`` when no text boxes are found or the vote is too
+        uncertain (never raises for empty pages).  Model / ONNX runtime
+        failures raise :class:`OcrError` like :meth:`recognize`.
+        """
+        import numpy as np
+
+        if img.width < 2 or img.height < 2:
+            return None
+        try:
+            rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+            prob = self._detect_prob(rgb)
+            boxes = self._detect_boxes(prob, img.width, img.height)
+            votes = {0: 0.0, 90: 0.0, 180: 0.0, 270: 0.0}
+            vote_total = 0.0
+            counted = 0
+            for points, det_score in boxes:
+                crop_w, crop_h = _box_dimensions(points)
+                crop = _perspective_crop(rgb, points)
+                if crop is None or crop.size == 0:
+                    continue
+                upside_down, cls_conf = self._classify_crop(crop)
+                if cls_conf <= 0.0:
+                    continue
+                vertical = crop_h > crop_w * _VERTICAL_CROP_ASPECT
+                if vertical:
+                    angle = 90 if upside_down else 270
+                else:
+                    angle = 180 if upside_down else 0
+                votes[angle] += float(det_score) * cls_conf
+                vote_total += float(det_score)
+                counted += 1
+            if counted == 0 or vote_total <= 0.0:
+                return None
+            angle = max(votes, key=lambda key: votes[key])
+            confidence = votes[angle] / vote_total
+            if confidence < ORIENTATION_MIN_CONFIDENCE:
+                return None
+            return OrientationGuess(angle=angle, confidence=confidence, boxes=counted)
+        except OcrError:
+            raise
+        except Exception as exc:
+            raise OcrError(self.models.det.parent, f"OCR 方向检测异常: {exc}") from exc
 
     def _ctc_decode(self, logits: np.ndarray) -> tuple[str, float]:
         indices = logits.argmax(axis=-1)
