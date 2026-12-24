@@ -104,6 +104,9 @@ class TaskSignals(QObject):
     item_done = Signal(str, int, object)
     finished = Signal(object)
     failed = Signal(str)
+    #: ``cache_key`` emitted when a ``ThumbTask`` actually begins rendering
+    #: (lets the manager show the PDF page ``loading`` state; T-GUI-14).
+    task_started = Signal(object)
 
 
 @dataclass(frozen=True)
@@ -153,7 +156,7 @@ class ImportTask(QRunnable):
         entries: list[Path] = []
         for path in self.paths:
             if path.is_dir():
-                entries.extend(batch.scan_files(path, recursive=self.recursive))
+                entries.extend(guiops.scan_gui_files(path, recursive=self.recursive))
             else:
                 entries.append(path)
         total = len(entries)
@@ -170,11 +173,13 @@ class ImportTask(QRunnable):
         candidates: list[guiops.ImportCandidate] = []
         keys: list[str | None] = []
         for index, entry in enumerate(entries, start=1):
-            produced = guiops.inspect_import_paths([entry], recursive=self.recursive)
+            produced = guiops.inspect_import_paths(
+                [entry], recursive=self.recursive, include_pdf=True
+            )
             for candidate in produced:
                 candidates.append(candidate)
                 if candidate.status == "ok":
-                    keys.append(guiops.normalize_source_key(candidate.src))
+                    keys.append(guiops.normalize_source_key(candidate.src, candidate.pdf_page))
                 else:
                     keys.append(None)
             self.signals.progress.emit(index, total, "import")
@@ -202,6 +207,7 @@ def _coerce_process_target(target: object) -> ProcessTarget:
             source_path=Path(target.source_path),
             display_name=target.display_name,
             params=_copy_params(target.params),
+            pdf_page=target.pdf_page,
         )
     source_path = Path(getattr(target, "source_path"))
     display_name = getattr(target, "display_name", None)
@@ -213,18 +219,24 @@ def _coerce_process_target(target: object) -> ProcessTarget:
         source_path=source_path,
         display_name=str(display_name),
         params=_copy_params(getattr(target, "params", None)),
+        pdf_page=getattr(target, "pdf_page", None),
     )
 
 
 @dataclass
 class ProcessTarget:
-    """Immutable snapshot of one process target taken on the GUI thread."""
+    """Immutable snapshot of one process target taken on the GUI thread.
+
+    ``pdf_page`` carries the zero-based PDF page index for PDF page items
+    (FR-29, T-GUI-14); image items keep ``None``.
+    """
 
     uid: str
     state_rev: int
     source_path: Path
     display_name: str
     params: ProcessParams | None = None
+    pdf_page: int | None = None
 
 
 @dataclass
@@ -372,6 +384,7 @@ class ProcessTask(QRunnable):
                 opts_from_params(self.params),
                 ocr_lang=self.ocr_lang,
                 ocr_model_dir=self.ocr_model_dir,
+                pdf_page=target.pdf_page,
             )
             page = None
             try:
@@ -446,13 +459,18 @@ class ProcessTask(QRunnable):
 
 @dataclass
 class ExportTarget:
-    """Immutable snapshot of one export target taken on the GUI thread."""
+    """Immutable snapshot of one export target taken on the GUI thread.
+
+    ``pdf_page`` carries the zero-based PDF page index for PDF page items
+    (FR-29, T-GUI-14); image items keep ``None``.
+    """
 
     uid: str
     state_rev: int
     source_path: Path
     display_name: str
     params: ProcessParams | None = None
+    pdf_page: int | None = None
 
 
 @dataclass(frozen=True)
@@ -537,6 +555,7 @@ def _coerce_export_target(target: object) -> ExportTarget:
             source_path=Path(target.source_path),
             display_name=str(target.display_name),
             params=_copy_params(target.params),
+            pdf_page=target.pdf_page,
         )
     source_path = Path(getattr(target, "source_path"))
     display_name = getattr(target, "display_name", None)
@@ -548,6 +567,7 @@ def _coerce_export_target(target: object) -> ExportTarget:
         source_path=source_path,
         display_name=str(display_name),
         params=_copy_params(getattr(target, "params", None)),
+        pdf_page=getattr(target, "pdf_page", None),
     )
 
 
@@ -658,11 +678,14 @@ class ExportTask(QRunnable):
                 break
             dst: Path | None = None
             try:
-                opts = export_options_from_params(
-                    target.params,
-                    ocr=self.ocr,
-                    ocr_lang=self.ocr_lang,
-                    ocr_model_dir=self.ocr_model_dir,
+                opts = replace(
+                    export_options_from_params(
+                        target.params,
+                        ocr=self.ocr,
+                        ocr_lang=self.ocr_lang,
+                        ocr_model_dir=self.ocr_model_dir,
+                    ),
+                    pdf_page=target.pdf_page,
                 )
                 base_name = sanitize_filename(target.source_path.stem)
                 dst = resolve_conflict(output_dir / f"{base_name}.{ext}", overwrite=False)
@@ -725,7 +748,16 @@ class ExportTask(QRunnable):
             )
             return
         if self.ocr:
-            items = [(target.source_path, opts_from_params(target.params)) for target in targets]
+            items = [
+                (
+                    target.source_path,
+                    replace(
+                        opts_from_params(target.params),
+                        pdf_page=target.pdf_page,
+                    ),
+                )
+                for target in targets
+            ]
             merged = export_merged_pdf(
                 items,
                 output_dir / "合并文档.pdf",
@@ -735,7 +767,13 @@ class ExportTask(QRunnable):
             )
         else:
             items = [
-                (target.source_path, export_options_from_params(target.params))
+                (
+                    target.source_path,
+                    replace(
+                        export_options_from_params(target.params),
+                        pdf_page=target.pdf_page,
+                    ),
+                )
                 for target in targets
             ]
             merged = export_merged_pdf(items, output_dir / "合并文档.pdf", ocr=False)
@@ -814,12 +852,15 @@ class ThumbResult:
 class ThumbTask(QRunnable):
     """Background thumbnail generator for one ``(uid, state_rev, dpr)`` key.
 
-    Original items decode via core ``decode_image(path, ConvertOptions())``;
-    processed items use core ``prepare_page(path, opts_from_params(params))``
-    so no Pillow decoding/preprocessing algorithm is re-implemented in the
-    GUI layer (ARCHITECTURE.md §10.6, NFR-12).  Transparency is composited
-    onto white via core ``flatten_alpha`` and the result is scaled (long edge
-    ≤ ``max_edge`` logical pixels, physical size by DPR) into a ``QImage``.
+    Original items decode via core ``decode_image(path, opts)``; processed
+    items use core ``prepare_page(path, opts_from_params(params))`` so no
+    Pillow decoding/preprocessing algorithm is re-implemented in the GUI layer
+    (ARCHITECTURE.md §10.6, NFR-12).  PDF page items carry their zero-based
+    ``pdf_page`` on the options so both paths rasterize that page through
+    ``pdfimport.render_pdf_page`` (FR-29, T-GUI-14).  Transparency is
+    composited onto white via core ``flatten_alpha`` and the result is scaled
+    (long edge ≤ ``max_edge`` logical pixels, physical size by DPR) into a
+    ``QImage``; the full-page Pillow raster is closed before returning.
     """
 
     def __init__(
@@ -835,6 +876,7 @@ class ThumbTask(QRunnable):
         cache_key: tuple[object, object, object] | None = None,
         signals: TaskSignals | None = None,
         item: object | None = None,
+        pdf_page: int | None = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -843,6 +885,8 @@ class ThumbTask(QRunnable):
             state_rev = int(getattr(item, "state_rev", state_rev))
             source_path = getattr(item, "source_path", source_path)
             params = getattr(item, "params", params)
+            if pdf_page is None:
+                pdf_page = getattr(item, "pdf_page", None)
             if processed is None:
                 status = getattr(item, "status", None)
                 status_value = getattr(status, "value", status)
@@ -856,6 +900,7 @@ class ThumbTask(QRunnable):
         self.source_path = None if source_path is None else Path(source_path)
         self.params = params
         self.processed = bool(params is not None) if processed is None else bool(processed)
+        self.pdf_page = None if pdf_page is None else int(pdf_page)
         self.dpr = max(0.25, float(dpr))
         self.max_edge = max(1, int(max_edge))
         self.cache_key = cache_key
@@ -863,6 +908,9 @@ class ThumbTask(QRunnable):
 
     def run(self) -> None:
         """Generate the thumbnail off the GUI thread; never raise to Qt."""
+        started = getattr(self.signals, "task_started", None)
+        if started is not None:
+            started.emit(self.cache_key)
         try:
             result = self._generate()
         except Exception as exc:  # corrupt/missing source must not crash the app
@@ -887,12 +935,12 @@ class ThumbTask(QRunnable):
             raise ValueError("source_path is required for a thumbnail task")
         path = self.source_path
         if self.processed:
-            opts = opts_from_params(self.params)
+            opts = replace(opts_from_params(self.params), pdf_page=self.pdf_page)
             page, _steps = prepare_page(path, opts)
             image = page
             background = opts.bg
         else:
-            opts = converter.ConvertOptions()
+            opts = replace(converter.ConvertOptions(), pdf_page=self.pdf_page)
             image = decode_image(path, opts)
             background = opts.bg
         qimage = _thumbnail_qimage_from_pil(

@@ -531,27 +531,27 @@ def test_import_flow_calls_core_scan_inspect_and_key_public_interfaces(
     window = make_window(provider)
 
     scan_calls: list[tuple[Path, bool]] = []
-    original_scan = batch.scan_files
+    original_scan = guiops.scan_gui_files
 
     def spy_scan(path, recursive=True):
         scan_calls.append((Path(path), recursive))
         return original_scan(path, recursive=recursive)
 
-    inspect_calls: list[tuple[tuple[Path, ...], bool]] = []
+    inspect_calls: list[tuple[tuple[Path, ...], bool, bool]] = []
     original_inspect = guiops.inspect_import_paths
 
-    def spy_inspect(paths, *, recursive=True):
-        inspect_calls.append((tuple(Path(path) for path in paths), recursive))
-        return original_inspect(paths, recursive=recursive)
+    def spy_inspect(paths, *, recursive=True, include_pdf=False):
+        inspect_calls.append((tuple(Path(path) for path in paths), recursive, include_pdf))
+        return original_inspect(paths, recursive=recursive, include_pdf=include_pdf)
 
     normalize_calls: list[Path] = []
     original_normalize = guiops.normalize_source_key
 
-    def spy_normalize(path):
+    def spy_normalize(path, pdf_page=None):
         normalize_calls.append(Path(path))
-        return original_normalize(path)
+        return original_normalize(path, pdf_page=pdf_page)
 
-    monkeypatch.setattr(batch, "scan_files", spy_scan)
+    monkeypatch.setattr(guiops, "scan_gui_files", spy_scan)
     monkeypatch.setattr(guiops, "inspect_import_paths", spy_inspect)
     monkeypatch.setattr(guiops, "normalize_source_key", spy_normalize)
 
@@ -561,7 +561,7 @@ def test_import_flow_calls_core_scan_inspect_and_key_public_interfaces(
     assert window.image_model.rowCount() == 1
     assert window.image_model.items()[0].display_name == "a.png"
     assert scan_calls == [(directory, True)]
-    assert inspect_calls == [((image,), True), ((notes,), True)]
+    assert inspect_calls == [((image,), True, True)]
     assert normalize_calls == [image]
 
 

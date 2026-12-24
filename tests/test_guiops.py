@@ -1144,6 +1144,7 @@ def test_public_exports_and_existing_signatures():
         "export_merged_pdf",
         "inspect_import_paths",
         "normalize_source_key",
+        "scan_gui_files",
     }
     for name in guiops.__all__:
         assert hasattr(guiops, name)

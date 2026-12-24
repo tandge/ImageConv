@@ -256,6 +256,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
             theme.FONT_CAPTION_LETTER_SPACING,
         )
         self._placeholder_font = _font(theme.FONT_FOOTNOTE_SIZE, theme.FONT_FOOTNOTE_WEIGHT)
+        self._error_font = _font(theme.FONT_TITLE_SIZE, theme.FONT_TITLE_WEIGHT)
         self._filename_metrics = QFontMetrics(self._filename_font)
         self._badge_metrics = QFontMetrics(self._badge_font)
         self._index_metrics = QFontMetrics(self._index_font)
@@ -530,6 +531,13 @@ class ThumbnailDelegate(QStyledItemDelegate):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(self._color(theme.FILL))
             painter.drawRect(thumb)
+            render_status = getattr(item, "render_status", "ready")
+            if render_status in ("pending", "loading"):
+                self._paint_thumbnail_placeholder(painter, thumb)
+                return
+            if render_status == "failed":
+                self._paint_thumbnail_render_failed(painter, thumb)
+                return
             pixmap = None
             if self._manager is not None:
                 pixmap = self._manager.lookup(item, dpr=self._dpr)
@@ -549,11 +557,19 @@ class ThumbnailDelegate(QStyledItemDelegate):
                     )
                     painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
             else:
-                painter.setPen(self._color(theme.LABEL_3))
-                painter.setFont(self._placeholder_font)
-                painter.drawText(thumb, Qt.AlignmentFlag.AlignCenter, "\u2026")
+                self._paint_thumbnail_placeholder(painter, thumb)
         finally:
             painter.restore()
+
+    def _paint_thumbnail_placeholder(self, painter: QPainter, thumb: QRectF) -> None:
+        painter.setPen(self._color(theme.LABEL_3))
+        painter.setFont(self._placeholder_font)
+        painter.drawText(thumb, Qt.AlignmentFlag.AlignCenter, "\u2026")
+
+    def _paint_thumbnail_render_failed(self, painter: QPainter, thumb: QRectF) -> None:
+        painter.setPen(self._color(theme.BADGE_FAILED_BG))
+        painter.setFont(self._error_font)
+        painter.drawText(thumb, Qt.AlignmentFlag.AlignCenter, "!")
 
     def _paint_index(
         self,
@@ -1261,6 +1277,9 @@ class GridView(QWidget):
         if manager is None:
             return
         manager.thumbnail_changed.connect(self._on_thumbnail_changed)
+        render_changed = getattr(manager, "render_status_changed", None)
+        if render_changed is not None:
+            render_changed.connect(self._on_render_status_changed)
 
     def _disconnect_manager(self, manager: ThumbnailManager | None) -> None:
         if manager is None:
@@ -1269,6 +1288,12 @@ class GridView(QWidget):
             manager.thumbnail_changed.disconnect(self._on_thumbnail_changed)
         except (RuntimeError, TypeError):
             pass
+        render_changed = getattr(manager, "render_status_changed", None)
+        if render_changed is not None:
+            try:
+                render_changed.disconnect(self._on_render_status_changed)
+            except (RuntimeError, TypeError):
+                pass
 
     @property
     def manager(self) -> ThumbnailManager:
@@ -1394,6 +1419,10 @@ class GridView(QWidget):
         index = model.index(row, 0)
         self.view.update(index)
         self.view.viewport().update()
+
+    def _on_render_status_changed(self, uid: str, state_rev: int = 0, *_args: object) -> None:
+        """Repaint the PDF page cell on ``pending``/``loading``/``ready``/``failed``."""
+        self._on_thumbnail_changed(uid, state_rev)
 
     def _on_selection_changed(self) -> None:
         self.selection_changed.emit()

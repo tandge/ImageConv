@@ -20,6 +20,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 QT_ROOTS = {"PySide6", "PySide2", "PyQt5", "PyQt6"}
+PDFIUM_ROOTS = {"pypdfium2", "pypdfium2_raw"}
 
 
 def _env() -> dict[str, str]:
@@ -69,6 +70,113 @@ def test_cli_and_core_sources_never_import_qt():
 def test_isolation_test_module_does_not_import_qt():
     roots = _imported_roots(Path(__file__))
     assert not (roots & QT_ROOTS)
+
+
+def _pypdfium_import_contexts(path: Path) -> list[tuple[str, bool]]:
+    """Return ``(file, inside_function)`` for every pypdfium import node."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: list[tuple[str, bool]] = []
+
+    def _visit(node: ast.AST, inside_function: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inside_function = True
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in PDFIUM_ROOTS:
+                    found.append((path.name, inside_function))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in PDFIUM_ROOTS:
+                found.append((path.name, inside_function))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, inside_function)
+
+    _visit(tree, False)
+    return found
+
+
+def test_pypdfium2_is_only_lazily_imported_inside_core_pdfimport():
+    contexts: list[tuple[str, bool]] = []
+    for folder in ("cli", "core"):
+        for path in sorted((ROOT / "src" / "imgconv" / folder).glob("*.py")):
+            contexts.extend(_pypdfium_import_contexts(path))
+    assert contexts, "expected the lazy import in core/pdfimport.py"
+    assert all(inside_function for _name, inside_function in contexts)
+    assert {name for name, _inside in contexts} == {"pdfimport.py"}
+
+
+def test_gui_sources_never_reference_pypdfium2_directly():
+    offenders = []
+    for path in sorted((ROOT / "src" / "imgconv" / "gui").glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "pypdfium2" in text or _pypdfium_import_contexts(path):
+            offenders.append(str(path.relative_to(ROOT)))
+    assert offenders == []
+
+
+def test_cli_core_subprocesses_do_not_load_pypdfium2(tmp_path: Path):
+    src = tmp_path / "sample.png"
+    Image.new("RGB", (8, 6), (12, 34, 56)).save(src, format="PNG")
+    code = (
+        "import sys, pathlib\n"
+        "from imgconv.cli.main import main\n"
+        "assert main(['--version']) == 0\n"
+        "from imgconv.core import guiops, pdfimport\n"
+        "from imgconv.core.converter import ConvertOptions, decode_image\n"
+        "opts = ConvertOptions()\n"
+        f"src = pathlib.Path({str(src)!r})\n"
+        "img = decode_image(src, opts)\n"
+        "img.close()\n"
+        "items = guiops.inspect_import_paths([src], include_pdf=True)\n"
+        "assert [c.status for c in items] == ['ok']\n"
+        "assert guiops.normalize_source_key(src)\n"
+        "assert pdfimport.PDF_RENDER_DPI == 300\n"
+        "bad = sorted(n for n in sys.modules if n.split('.')[0] in "
+        "{'pypdfium2', 'pypdfium2_raw'})\n"
+        "assert not bad, bad\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_cli_pdf_input_subprocess_fails_without_loading_pypdfium(tmp_path: Path, make_pdf):
+    pdf = make_pdf("doc.pdf", pages=[(200, 30, 30)], page_size=(100.0, 150.0))
+    out = tmp_path / "out"
+    out.mkdir()
+    before = (pdf.stat().st_size, pdf.read_bytes())
+    code = (
+        "import sys\n"
+        "from imgconv.cli.main import main\n"
+        f"rc = main(['-i', {str(pdf)!r}, '-o', {str(out)!r}, '-f', 'jpg'])\n"
+        "assert rc == 3, rc\n"
+        "bad = sorted(n for n in sys.modules if n.split('.')[0] in "
+        "{'pypdfium2', 'pypdfium2_raw'})\n"
+        "assert not bad, bad\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert list(out.iterdir()) == []
+    assert (pdf.stat().st_size, pdf.read_bytes()) == before
+
+
+def test_cli_mixed_directory_skips_pdf_without_loading_pypdfium(tmp_path: Path, make_pdf):
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    Image.new("RGB", (8, 6), (12, 34, 56)).save(src_dir / "sample.png", format="PNG")
+    make_pdf("doc.pdf", pages=[(200, 30, 30)], directory=src_dir, page_size=(100.0, 150.0))
+    out = tmp_path / "out"
+    out.mkdir()
+    code = (
+        "import sys\n"
+        "from imgconv.cli.main import main\n"
+        f"rc = main(['-i', {str(src_dir)!r}, '-o', {str(out)!r}, '-f', 'jpg'])\n"
+        "assert rc == 0, rc\n"
+        "bad = sorted(n for n in sys.modules if n.split('.')[0] in "
+        "{'pypdfium2', 'pypdfium2_raw'})\n"
+        "assert not bad, bad\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert sorted(path.name for path in out.iterdir()) == ["sample.jpg"]
 
 
 def test_cli_version_subprocess_does_not_load_qt():

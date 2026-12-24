@@ -16,6 +16,7 @@ dependencies = [
     "opencv-python-headless>=4.8,<5.0",
     "onnxruntime>=1.17,<2.0",
     "PySide6>=6.8,<6.13",
+    "pypdfium2>=5.12,<6.0",
 ]
 
 [project.optional-dependencies]
