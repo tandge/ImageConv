@@ -906,17 +906,36 @@ class MainWindow(QMainWindow):
                     )
                     continue
                 seen_keys.add(source_key)
+                is_pdf_page = candidate.pdf_page is not None
+                base_name = Path(candidate.src).name
+                display_name = (
+                    strings.get(
+                        "grid.name.pdf_page",
+                        name=base_name,
+                        page=int(candidate.pdf_page) + 1,
+                    )
+                    if is_pdf_page
+                    else base_name
+                )
                 new_items.append(
                     ImageItem(
                         uid=uuid.uuid4().hex,
                         source_path=Path(candidate.src),
                         source_key=source_key,
-                        display_name=Path(candidate.src).name,
+                        display_name=display_name,
                         params=None,
                         status=ItemStatus.ORIGINAL,
                         degraded_steps=[],
                         error=None,
                         state_rev=0,
+                        pdf_page=int(candidate.pdf_page) if is_pdf_page else None,
+                        pdf_page_count=(
+                            int(candidate.pdf_page_count)
+                            if is_pdf_page and candidate.pdf_page_count is not None
+                            else None
+                        ),
+                        render_status="pending" if is_pdf_page else "ready",
+                        render_error=None,
                     )
                 )
                 added += 1
@@ -995,6 +1014,7 @@ class MainWindow(QMainWindow):
                     source_path=item.source_path,
                     display_name=item.display_name,
                     params=previous.copy() if isinstance(previous, ProcessParams) else previous,
+                    pdf_page=item.pdf_page,
                 )
             )
         if not targets:
@@ -1232,6 +1252,7 @@ class MainWindow(QMainWindow):
                     source_path=item.source_path,
                     display_name=item.display_name,
                     params=params.copy() if isinstance(params, ProcessParams) else params,
+                    pdf_page=item.pdf_page,
                 )
             )
         return targets

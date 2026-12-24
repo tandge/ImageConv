@@ -219,7 +219,7 @@ def test_import_directory_recursive_sorted_after_existing_items(qtbot, tmp_path,
     assert notice.level == "success"
     assert not notice.isHidden()
     lines = notice.message_label.text().splitlines()
-    assert lines[0] == strings.get("import.done", added=3, duplicate=0, unsupported=3, failed=1)
+    assert lines[0] == strings.get("import.done", added=3, duplicate=0, unsupported=0, failed=1)
     failure_lines = _failure_lines(notice.message_label.text())
     assert len(failure_lines) == 1
     assert failure_lines[0].startswith("失败:corrupt.jpg:")
@@ -426,8 +426,8 @@ def test_import_supported_formats_from_core_including_heic_and_svg(
     seen_skipped_reasons: list[str] = []
     original_inspect = guiops.inspect_import_paths
 
-    def spy_inspect(paths, *, recursive=True):
-        result = original_inspect(paths, recursive=recursive)
+    def spy_inspect(paths, *, recursive=True, include_pdf=False):
+        result = original_inspect(paths, recursive=recursive, include_pdf=include_pdf)
         for candidate in result:
             if candidate.status == "skipped":
                 seen_skipped_reasons.append(candidate.reason)
@@ -513,15 +513,15 @@ def test_import_runs_precheck_in_serial_background_pool_with_progress(qtbot, tmp
     original_inspect = guiops.inspect_import_paths
     original_normalize = guiops.normalize_source_key
 
-    def blocking_inspect(paths, *, recursive=True):
+    def blocking_inspect(paths, *, recursive=True, include_pdf=False):
         inspect_calls.append((threading.get_ident(), [Path(p) for p in paths], recursive))
         entered.set()
         release.wait(timeout=10)
-        return original_inspect(paths, recursive=recursive)
+        return original_inspect(paths, recursive=recursive, include_pdf=include_pdf)
 
-    def spy_normalize(path):
+    def spy_normalize(path, pdf_page=None):
         normalize_calls.append(threading.get_ident())
-        return original_normalize(path)
+        return original_normalize(path, pdf_page=pdf_page)
 
     monkeypatch.setattr(guiops, "inspect_import_paths", blocking_inspect)
     monkeypatch.setattr(guiops, "normalize_source_key", spy_normalize)
@@ -572,12 +572,12 @@ def test_consecutive_import_triggers_serialize_and_apply_in_order(qtbot, tmp_pat
     calls: list[list[Path]] = []
     original_inspect = guiops.inspect_import_paths
 
-    def controlled_inspect(paths, *, recursive=True):
+    def controlled_inspect(paths, *, recursive=True, include_pdf=False):
         calls.append([Path(p) for p in paths])
         if len(calls) == 1:
             first_entered.set()
             release.wait(timeout=10)
-        return original_inspect(paths, recursive=recursive)
+        return original_inspect(paths, recursive=recursive, include_pdf=include_pdf)
 
     monkeypatch.setattr(guiops, "inspect_import_paths", controlled_inspect)
     provider = FakeDialogProvider(files=[first])
@@ -615,7 +615,7 @@ def test_import_unexpected_exception_shows_error_and_keeps_list(qtbot, monkeypat
     window.image_model.append_items([existing])
     assert window.image_model.rowCount() == 1
 
-    def boom(paths, *, recursive=True):
+    def boom(paths, *, recursive=True, include_pdf=False):
         raise RuntimeError("simulated precheck failure")
 
     monkeypatch.setattr(guiops, "inspect_import_paths", boom)
@@ -688,7 +688,7 @@ def test_import_warning_and_error_notices_persist_until_closed_or_replaced(
     assert "失败:corrupt_b.jpg:" in notice.message_label.text()
     assert "corrupt_a.jpg" not in notice.message_label.text()
 
-    def boom(paths, *, recursive=True):
+    def boom(paths, *, recursive=True, include_pdf=False):
         raise RuntimeError("boom message")
 
     monkeypatch.setattr(guiops, "inspect_import_paths", boom)

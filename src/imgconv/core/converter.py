@@ -55,6 +55,7 @@ from typing import Any, Literal
 
 from PIL import Image
 
+from imgconv.core import pdfimport
 from imgconv.core.dpiops import resample_to_dpi, resolve_src_dpi
 from imgconv.core.errors import DecodeError, ImageConvError, ParamError
 from imgconv.core.gifops import (
@@ -116,6 +117,9 @@ class ConvertOptions:
     ``ocr`` / ``ocr_lang`` / ``ocr_model_dir`` (T-028, FR-16/ADR-22) add an
     invisible text layer to PDF output only (``--ocr`` with any other target
     raises :class:`ParamError`).
+    ``pdf_page`` (T-GUI-14, FR-29/AC-45) selects a zero-based page of a PDF
+    source to rasterize via :func:`imgconv.core.pdfimport.render_pdf_page`;
+    the CLI never sets it (``None`` keeps the existing image decode path).
     """
 
     quality: int = 85
@@ -140,6 +144,7 @@ class ConvertOptions:
     ocr: bool = False
     ocr_lang: str = "ch"
     ocr_model_dir: Path | None = None
+    pdf_page: int | None = None
 
 
 @dataclass
@@ -215,15 +220,21 @@ def _save_params(fmt: str, opts: ConvertOptions) -> dict[str, Any]:
 
 
 def decode_image(src: Path, opts: ConvertOptions) -> Image.Image:
-    """Decode *src*, routing SVG markup to :func:`rasterize_svg` (ADR-15).
+    """Decode *src*, routing PDF pages and SVG markup to their rasterizers.
 
-    The single decode entry shared by ``convert_one`` and
-    :func:`iter_pdf_pages` so both flows see identical behaviour: Pillow
-    first; a ``DecodeError`` is re-checked against the content sniff and
-    rasterised as SVG (``opts.svg_scale``) when the file sniffs as SVG,
-    otherwise the error propagates.  ``opts.svg_scale`` therefore only ever
-    reaches SVG input (PRD 4.2: accepted and ignored otherwise).
+    With ``opts.pdf_page`` set (T-GUI-14, FR-29/AC-45) the zero-based PDF
+    page is rendered by :func:`imgconv.core.pdfimport.render_pdf_page` (RGB,
+    white background, ``info["dpi"]`` = effective DPI); the CLI never sets
+    ``opts.pdf_page``.  Otherwise the single decode entry shared by
+    ``convert_one`` and :func:`iter_pdf_pages` so both flows see identical
+    behaviour: Pillow first; a ``DecodeError`` is re-checked against the
+    content sniff and rasterised as SVG (``opts.svg_scale``) when the file
+    sniffs as SVG, otherwise the error propagates.  ``opts.svg_scale``
+    therefore only ever reaches SVG input (PRD 4.2: accepted and ignored
+    otherwise).
     """
+    if opts.pdf_page is not None:
+        return pdfimport.render_pdf_page(Path(src), opts.pdf_page)
     try:
         return load_image(src)
     except DecodeError:

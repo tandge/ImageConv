@@ -68,6 +68,9 @@ class ThumbnailManager(QObject):
     thumbnail_failed = Signal(str, int, str)
     #: ``uid, state_rev`` on both success and failure (paint refresh hint).
     thumbnail_changed = Signal(str, int)
+    #: ``uid, state_rev, render_status, render_error`` for PDF page items
+    #: (T-GUI-14, FR-29): pending -> loading -> ready/failed.
+    render_status_changed = Signal(str, int, str, str)
 
     def __init__(
         self,
@@ -92,8 +95,13 @@ class ThumbnailManager(QObject):
         self._failed: dict[CacheKey, str] = {}
         #: uid -> (state token: "source" | state_rev int, state_rev)
         self._latest: dict[str, tuple[object, int]] = {}
+        #: uid -> PDF page item tracked for render_status updates (FR-29).
+        self._items: dict[str, Any] = {}
         self._signals = TaskSignals(self)
         self._signals.finished.connect(self._on_task_finished)
+        task_started = getattr(self._signals, "task_started", None)
+        if task_started is not None:
+            task_started.connect(self._on_task_started)
 
     # --- configuration / introspection ------------------------------------
 
@@ -203,6 +211,50 @@ class ThumbnailManager(QObject):
     cache_get = get
     lookup_pixmap = get
 
+    # --- PDF render status (T-GUI-14, FR-29) -------------------------------
+
+    @staticmethod
+    def _is_pdf_page_item(item: Any) -> bool:
+        return getattr(item, "pdf_page", None) is not None
+
+    def _remember_pdf_item(self, item: Any) -> None:
+        if self._is_pdf_page_item(item):
+            self._items[str(getattr(item, "uid"))] = item
+
+    def _set_render_status(self, uid: str, status: str, error: str = "") -> None:
+        """Update a PDF page item's render lifecycle and notify the grid.
+
+        Only items carrying ``pdf_page`` are mutated; regular image items
+        keep their default ``ready`` state.  Emits
+        :attr:`render_status_changed` only when the status or error changes.
+        """
+        item = self._items.get(str(uid))
+        if item is None or not self._is_pdf_page_item(item):
+            return
+        new_error = (error or "") if status == "failed" else None
+        if (
+            getattr(item, "render_status", "ready") == status
+            and getattr(item, "render_error", None) == new_error
+        ):
+            return
+        item.render_status = status
+        item.render_error = new_error
+        state_rev = int(getattr(item, "state_rev", 0))
+        self.render_status_changed.emit(str(uid), state_rev, status, new_error or "")
+
+    def _on_task_started(self, key: object) -> None:
+        """Mark a queued PDF page source render as ``loading`` (main thread)."""
+        if not isinstance(key, tuple) or len(key) != 3:
+            return
+        if self._pending.get(key) is None:
+            return
+        uid = str(key[0])
+        latest = self._latest.get(uid)
+        if latest is None or latest[0] != key[1]:
+            return
+        if key[1] == SOURCE_TOKEN:
+            self._set_render_status(uid, "loading")
+
     # --- requests ----------------------------------------------------------
 
     def request(
@@ -218,6 +270,8 @@ class ThumbnailManager(QObject):
         duplicate in-flight/queued request for the same cache key is ignored
         (dedup).  Changing ``state_rev``/restoring invalidates stale processed
         entries for the uid while keeping the source key for instant restore.
+        PDF page items additionally follow ``pending -> loading -> ready/failed``
+        through :attr:`render_status_changed` (T-GUI-14, FR-29).
         """
         uid = str(getattr(item, "uid"))
         bucket = dpr_bucket(1.0 if dpr is None else dpr)
@@ -228,6 +282,7 @@ class ThumbnailManager(QObject):
             token = int(getattr(item, "state_rev", 0))
             key = (uid, token, bucket)
         state_rev = int(getattr(item, "state_rev", 0))
+        self._remember_pdf_item(item)
 
         previous = self._latest.get(uid)
         if previous is None or previous[0] != token:
@@ -236,14 +291,19 @@ class ThumbnailManager(QObject):
 
         pixmap = self.get(key)
         if pixmap is not None:
+            self._set_render_status(uid, "ready")
             return pixmap
         if key in self._pending:
             return None
         if force:
             self._failed.pop(key, None)
         elif key in self._failed:
+            if key[1] == SOURCE_TOKEN:
+                self._set_render_status(uid, "failed", self._failed[key])
             return None
 
+        if key[1] == SOURCE_TOKEN:
+            self._set_render_status(uid, "pending")
         processed = not self.is_source_item(item)
         task = ThumbTask(
             uid=uid,
@@ -255,6 +315,7 @@ class ThumbnailManager(QObject):
             max_edge=self._max_edge,
             cache_key=key,
             signals=self._signals,
+            item=item,
         )
         self._pending[key] = task
         self.thumb_pool.start(task)
@@ -341,15 +402,24 @@ class ThumbnailManager(QObject):
             return  # cleared uid or stale request
         uid = result.uid
         latest = self._latest.get(uid)
-        if latest is None or latest[0] != key[1]:
-            return  # stale state_rev / removed item
         error = result.error
         if error is None and (result.image is None or result.image.isNull()):
             error = "empty thumbnail image"
+        if latest is None or latest[0] != key[1]:
+            # Stale state_rev / removed item: never cache the stale result,
+            # but a source PDF page render still settles its render_status.
+            if key[1] == SOURCE_TOKEN:
+                if error is not None:
+                    self._set_render_status(uid, "failed", error)
+                else:
+                    self._set_render_status(uid, "ready")
+            return
         if error is not None:
             self._failed[key] = error
             self.thumbnail_failed.emit(uid, result.state_rev, error)
             self.thumbnail_changed.emit(uid, result.state_rev)
+            if key[1] == SOURCE_TOKEN:
+                self._set_render_status(uid, "failed", error)
             return
         assert result.image is not None
         pixmap = QPixmap.fromImage(result.image)
@@ -358,12 +428,15 @@ class ThumbnailManager(QObject):
             self._failed[key] = message
             self.thumbnail_failed.emit(uid, result.state_rev, message)
             self.thumbnail_changed.emit(uid, result.state_rev)
+            if key[1] == SOURCE_TOKEN:
+                self._set_render_status(uid, "failed", message)
             return
         pixmap.setDevicePixelRatio(result.dpr)
         self._failed.pop(key, None)
         self._put_cache(key, pixmap)
         self.thumbnail_ready.emit(uid, result.state_rev, pixmap)
         self.thumbnail_changed.emit(uid, result.state_rev)
+        self._set_render_status(uid, "ready")
 
     # --- invalidation / cleanup -------------------------------------------
 
@@ -435,6 +508,7 @@ class ThumbnailManager(QObject):
         for key in [k for k in self._failed if k[0] == uid]:
             self._failed.pop(key, None)
         self._latest.pop(uid, None)
+        self._items.pop(uid, None)
         return removed
 
     invalidate_uid = clear_uid
@@ -448,6 +522,7 @@ class ThumbnailManager(QObject):
         self._pending.clear()
         self._failed.clear()
         self._latest.clear()
+        self._items.clear()
 
     def shutdown(self, timeout_ms: int = 1000) -> bool:
         """Clear pending bookkeeping and wait briefly for the thumb pool."""

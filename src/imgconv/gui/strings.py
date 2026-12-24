@@ -105,6 +105,8 @@ STRINGS: dict[str, str] = {
     "grid.badge.running": "处理中",
     "grid.tooltip.degraded": "降级步骤:{steps}",
     "grid.tooltip.failed": "处理失败:{reason}",
+    "grid.tooltip.render_failed": "栅格化失败:{reason}",
+    "grid.name.pdf_page": "{name} · 第 {page} 页",
     # status bar (§2.1 ruling: template + language labels)
     "status.total": "共 {total} 张",
     "status.selected": "选中 {selected}",
@@ -159,8 +161,8 @@ STRINGS: dict[str, str] = {
     "dialog.output.title": "选择输出目录",
     "dialog.model_dir.title": "选择 OCR 模型目录",
     "dialog.file.filter": (
-        "图片文件 (*.bmp *.png *.jpg *.jpeg *.webp *.tif *.tiff *.gif *.heic *.heif *.svg);;"
-        "所有文件 (*)"
+        "图片文件 (*.bmp *.png *.jpg *.jpeg *.webp *.tif *.tiff *.gif *.heic *.heif *.svg "
+        "*.pdf);;所有文件 (*)"
     ),
 }
 

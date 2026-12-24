@@ -31,6 +31,7 @@ from typing import Literal
 
 from PIL import Image
 
+from imgconv.core import pdfimport
 from imgconv.core.batch import SUPPORTED_EXTENSIONS, resolve_conflict, scan_files
 from imgconv.core.converter import (
     ConvertOptions,
@@ -51,7 +52,11 @@ __all__ = [
     "export_merged_pdf",
     "inspect_import_paths",
     "normalize_source_key",
+    "scan_gui_files",
 ]
+
+#: GUI import extensions: the CLI image whitelist plus ``.pdf`` (FR-29).
+_GUI_EXTENSIONS = frozenset(SUPPORTED_EXTENSIONS) | {".pdf"}
 
 #: Default page resolution when an item's ``ConvertOptions.dpi`` is ``None``:
 #: one PDF point equals one pixel (ADR-17, matching ``pdfops``).
@@ -60,11 +65,18 @@ _DEFAULT_RESOLUTION = 72.0
 
 @dataclass
 class ImportCandidate:
-    """One import candidate returned by :func:`inspect_import_paths` (FR-20)."""
+    """One import candidate returned by :func:`inspect_import_paths` (FR-20).
+
+    PDF page items (FR-29, T-GUI-14) carry a zero-based ``pdf_page`` and the
+    owning document's total ``pdf_page_count``; image items leave both
+    ``None``.
+    """
 
     src: Path
     status: Literal["ok", "skipped", "failed"]
     reason: str = ""
+    pdf_page: int | None = None
+    pdf_page_count: int | None = None
 
 
 @dataclass
@@ -134,9 +146,43 @@ def _validate_source(src: Path, opts: ConvertOptions) -> int | None:
         probe.close()
 
 
-def normalize_source_key(path: Path) -> str:
-    """Return the canonical de-duplication key for *path* (FR-20)."""
-    return os.path.normcase(os.path.realpath(path))
+def normalize_source_key(path: Path, pdf_page: int | None = None) -> str:
+    """Return the canonical de-duplication key for *path* (FR-20).
+
+    Image items (``pdf_page=None``) keep the v1.12 key; PDF page items
+    append ``#page=<index>`` so pages of one document stay distinct
+    (T-GUI-14, FR-29).
+    """
+
+    base = os.path.normcase(os.path.realpath(path))
+    if pdf_page is None:
+        return base
+    return f"{base}#page={pdf_page}"
+
+
+def scan_gui_files(input_path: Path, recursive: bool = True) -> list[Path]:
+    """Collect GUI-importable files under *input_path* (FR-29, T-GUI-14).
+
+    Like :func:`imgconv.core.batch.scan_files`, but the whitelist is
+    ``SUPPORTED_EXTENSIONS`` plus ``.pdf`` (case-insensitive) and the sort
+    key is the path string.  ``batch.scan_files`` and
+    ``SUPPORTED_EXTENSIONS`` are intentionally left unchanged (CLI stability).
+    """
+
+    input_path = Path(input_path)
+    if input_path.is_file():
+        return [input_path]
+    if not input_path.is_dir():
+        return []
+    pattern = "**/*" if recursive else "*"
+    return sorted(
+        (
+            p
+            for p in input_path.glob(pattern)
+            if p.is_file() and p.suffix.lower() in _GUI_EXTENSIONS
+        ),
+        key=str,
+    )
 
 
 def _inspect_file(src: Path) -> ImportCandidate:
@@ -158,10 +204,37 @@ def _inspect_file(src: Path) -> ImportCandidate:
     return ImportCandidate(src=src, status="ok")
 
 
-def inspect_import_paths(paths: Sequence[Path], *, recursive: bool = True) -> list[ImportCandidate]:
-    """Pre-check import paths in caller order (FR-20).
+def _inspect_pdf(src: Path) -> list[ImportCandidate]:
+    """Probe a PDF's page count and expand it into ordered page candidates.
 
-    File inputs keep their selection order; directory inputs are expanded
+    Only the page count is probed -- no page is rendered and the source is
+    never modified (FR-29).  A corrupt/encrypted/zero-page PDF becomes one
+    ``failed`` candidate with the reason, isolated from other paths.
+    """
+
+    try:
+        count = pdfimport.probe_pdf(src)
+    except (ImageConvError, OSError) as exc:
+        return [ImportCandidate(src=src, status="failed", reason=str(exc))]
+    return [
+        ImportCandidate(src=src, status="ok", pdf_page=page_index, pdf_page_count=count)
+        for page_index in range(count)
+    ]
+
+
+def _inspect_entry(src: Path, *, include_pdf: bool) -> list[ImportCandidate]:
+    if include_pdf and src.suffix.lower() == ".pdf":
+        return _inspect_pdf(src)
+    return [_inspect_file(src)]
+
+
+def inspect_import_paths(
+    paths: Sequence[Path], *, recursive: bool = True, include_pdf: bool = False
+) -> list[ImportCandidate]:
+    """Pre-check import paths in caller order (FR-20, FR-29).
+
+    With ``include_pdf=False`` (default) behaviour is identical to v1.12:
+    file inputs keep their selection order; directory inputs are expanded
     via :func:`imgconv.core.batch.scan_files` (path-string sorted, recursive
     unless *recursive* is false; an empty directory yields no candidates).
     A non-existent path becomes ``failed`` with a reason stating that the
@@ -171,15 +244,23 @@ def inspect_import_paths(paths: Sequence[Path], *, recursive: bool = True) -> li
     ``ImageConvError``/``OSError`` mapped to ``failed`` (``str(exc)``) and
     each decoded image released immediately.  Source files are never
     modified.
+
+    With ``include_pdf=True`` (GUI M8, T-GUI-14): directory inputs expand
+    via :func:`scan_gui_files` (images + PDF, path-string sorted); PDF file
+    entries are probed with :func:`imgconv.core.pdfimport.probe_pdf` only
+    and become consecutive ``ok`` page candidates (``pdf_page`` 0..N-1,
+    ``pdf_page_count`` N); an unreadable/corrupt/encrypted/zero-page PDF is
+    one ``failed`` candidate.  Image entries behave exactly as above.
     """
     candidates: list[ImportCandidate] = []
     for raw_path in paths:
         path = Path(raw_path)
         if path.is_file():
-            candidates.append(_inspect_file(path))
+            candidates.extend(_inspect_entry(path, include_pdf=include_pdf))
         elif path.is_dir():
-            for src in scan_files(path, recursive=recursive):
-                candidates.append(_inspect_file(src))
+            scanner = scan_gui_files if include_pdf else scan_files
+            for src in scanner(path, recursive=recursive):
+                candidates.extend(_inspect_entry(src, include_pdf=include_pdf))
         else:
             candidates.append(
                 ImportCandidate(src=path, status="failed", reason="path does not exist")

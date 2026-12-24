@@ -12,7 +12,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -150,18 +150,26 @@ def tooltip_for_item(item: ImageItem, *, running: bool = False) -> str:
     newline = chr(10)
     if running:
         return item.display_name + newline + strings.STRINGS["grid.badge.running"]
+    lines = [item.display_name]
     if item.status is ItemStatus.DEGRADED:
-        detail = strings.get("grid.tooltip.degraded", steps=", ".join(item.degraded_steps))
-        return item.display_name + newline + detail
-    if item.status is ItemStatus.FAILED:
-        detail = strings.get("grid.tooltip.failed", reason=item.error or "")
-        return item.display_name + newline + detail
-    return item.display_name
+        lines.append(strings.get("grid.tooltip.degraded", steps=", ".join(item.degraded_steps)))
+    elif item.status is ItemStatus.FAILED:
+        lines.append(strings.get("grid.tooltip.failed", reason=item.error or ""))
+    if getattr(item, "render_status", "ready") == "failed":
+        lines.append(strings.get("grid.tooltip.render_failed", reason=item.render_error or ""))
+    return newline.join(lines)
 
 
 @dataclass
 class ImageItem:
-    """One row of the session list (ARCHITECTURE.md §10.4)."""
+    """One row of the session list (ARCHITECTURE.md §10.4).
+
+    PDF page items (T-GUI-14, FR-29) additionally carry their zero-based
+    ``pdf_page``/``pdf_page_count`` and the thumbnail render lifecycle
+    ``render_status`` (``pending`` -> ``loading`` -> ``ready``/``failed``,
+    with ``render_error`` set on failure).  Image items keep the defaults
+    (``pdf_page=None``, ``render_status="ready"``).
+    """
 
     uid: str
     source_path: Path
@@ -172,6 +180,10 @@ class ImageItem:
     degraded_steps: list[str] = field(default_factory=list)
     error: str | None = None
     state_rev: int = 0
+    pdf_page: int | None = None
+    pdf_page_count: int | None = None
+    render_status: Literal["pending", "loading", "ready", "failed"] = "ready"
+    render_error: str | None = None
 
 
 class ImageListModel(QAbstractListModel):

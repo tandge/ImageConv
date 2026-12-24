@@ -772,6 +772,107 @@ def make_solid_image(tmp_path: Path) -> Callable[..., Path]:
     return _make
 
 
+# --- T-GUI-14 (FR-29/AC-45): runtime PDF samples via reportlab, no binaries ---
+
+_ZERO_PAGE_PDF = (
+    b"%PDF-1.4\n"
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+    b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+)
+
+
+def _write_reportlab_pdf(
+    path: Path,
+    *,
+    pages: list[tuple[int, int, int]] | None = None,
+    page_size: tuple[float, float] = (200.0, 300.0),
+    rotation: int = 0,
+    crop_box: tuple[float, float, float, float] | None = None,
+    encrypt: str | None = None,
+    text: str | None = None,
+) -> Path:
+    from reportlab.pdfgen import canvas
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pdf = canvas.Canvas(
+        str(path),
+        pagesize=page_size,
+        encrypt=encrypt,
+    )
+    colors = list(pages) if pages is not None else [(200, 30, 30), (30, 30, 200)]
+    for color in colors:
+        if rotation:
+            pdf.setPageRotation(rotation)
+        if crop_box is not None:
+            pdf.setCropBox(crop_box)
+        pdf.setFillColorRGB(color[0] / 255.0, color[1] / 255.0, color[2] / 255.0)
+        pdf.rect(0, 0, page_size[0], page_size[1], stroke=0, fill=1)
+        if text is not None:
+            pdf.setFillColorRGB(0, 0, 0)
+            pdf.setFont("Helvetica", 12)
+            pdf.drawString(10, page_size[1] / 2.0, text)
+        pdf.showPage()
+    pdf.save()
+    return path
+
+
+@pytest.fixture
+def make_pdf(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating small runtime PDFs via reportlab (T-GUI-14)."""
+
+    def _make_pdf(
+        name: str = "doc.pdf",
+        pages: list[tuple[int, int, int]] | None = None,
+        *,
+        directory: Path | None = None,
+        page_size: tuple[float, float] = (200.0, 300.0),
+        rotation: int = 0,
+        crop_box: tuple[float, float, float, float] | None = None,
+        encrypt: str | None = None,
+        text: str | None = None,
+    ) -> Path:
+        base = Path(directory) if directory is not None else tmp_path
+        return _write_reportlab_pdf(
+            base / name,
+            pages=pages,
+            page_size=page_size,
+            rotation=rotation,
+            crop_box=crop_box,
+            encrypt=encrypt,
+            text=text,
+        )
+
+    return _make_pdf
+
+
+@pytest.fixture
+def make_bad_pdf(tmp_path: Path) -> Callable[..., Path]:
+    """Factory creating corrupt/truncated/zero-page/encrypted PDFs (FR-29)."""
+
+    def _make_bad_pdf(kind: str = "corrupt", name: str | None = None) -> Path:
+        if kind == "corrupt":
+            path = tmp_path / (name or "corrupt.pdf")
+            path.write_bytes(random.Random(20261224).randbytes(256))
+            return path
+        if kind == "truncated":
+            source = _write_reportlab_pdf(tmp_path / "_truncated_source.pdf")
+            path = tmp_path / (name or "truncated.pdf")
+            data = source.read_bytes()
+            path.write_bytes(data[: max(1, len(data) // 3)])
+            source.unlink(missing_ok=True)
+            return path
+        if kind == "zero_page":
+            path = tmp_path / (name or "zero_page.pdf")
+            path.write_bytes(_ZERO_PAGE_PDF)
+            return path
+        if kind == "encrypted":
+            return _write_reportlab_pdf(tmp_path / (name or "encrypted.pdf"), encrypt="secret")
+        raise ValueError(f"unknown bad PDF kind: {kind!r}")
+
+    return _make_bad_pdf
+
+
 # --- T-GUI-01: pytest-qt compatibility for the legacy in-process zero-Qt check ---
 
 _QT_MODULE_PREFIXES = ("PySide6", "PySide2", "PyQt5", "PyQt6")
