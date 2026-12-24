@@ -174,6 +174,7 @@ GUI 100 缩略图(主线程事件耗时;`tests/test_gui_zoom.py::test_hundred_it
 - 版本号已更新:`pyproject.toml`、`src/imgconv/__init__.py`、`src/imgconv/core/ocrops.py` User-Agent、`tests/test_gui_isolation.py` 断言;
 - `tag v1.4.0` 推送触发 `.github/workflows/release.yml`:release job 跑完整四阶段门禁并构建 wheel + sdist;nuitka job 三平台构建并打包 CLI/GUI onedir;`publish` job 创建 GitHub Release 并挂 `imgconv-1.4.0-py3-none-any.whl`、`imgconv-1.4.0.tar.gz` 及三平台 CLI/GUI zip(均在 GitHub Actions 三平台矩阵验证;PR 合入后打 tag 并在 Releases 页面核对附件)。
 - 首次 `v1.4.0` tag 触发的 Release run 中 release job 阶段③失败:`pytest-qt` 在 Linux 导入 `QtGui` 报 `libEGL.so.1` 缺失(release job 的 Linux 依赖步骤此前只装了 cairo 头文件);修复 PR 将 release job 与 `ci.yml`/nuitka job 对齐,补装 `libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3`,并新增 `tests/test_gui_packaging.py::test_release_job_provides_qt_offscreen_runtime_libs_for_linux_gates` 防回归;修复合入后删除并重新推送 `v1.4.0` tag 触发 Release,最终发布链接与附件在 Releases 页面核对。
+- 重新触发后 release job 与三平台 nuitka job(CLI+GUI 构建、干净目录冒烟、打包)均通过,但 `publish` job 在创建 Release 上传附件时报 `HTTP 422 ReleaseAsset.name already exists`:`dist/imgconv-*.zip` 同时匹配 CLI zip 与 `imgconv-gui-*.zip`,而命令又额外列出 `dist/imgconv-gui-*.zip` 导致 GUI zip 被上传两次。修复 PR 在 `gh release create` 前用 `sort -u` 对附件列表去重,并在 `tests/test_gui_packaging.py::test_release_publish_attaches_cli_and_gui_zips_with_single_create` 增加去重断言;修复合入后再次重推 `v1.4.0` tag 触发 Release 并核对附件。
 
 ## 8. 被跳过用例说明
 | 用例 | 默认状态 | 原因 | 本次处置 |
