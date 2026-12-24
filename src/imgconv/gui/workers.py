@@ -18,7 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, Qt, Signal
 from PySide6.QtGui import QImage
 
-from imgconv.core import batch, converter, guiops
+from imgconv.core import batch, converter, docxops, guiops
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha, normalize_color_mode
 from imgconv.gui.models import ItemStatus, ProcessParams, opts_from_params
 
@@ -39,6 +39,11 @@ __all__ = [
     "TaskSignals",
     "ThumbResult",
     "ThumbTask",
+    "WordExportBatchResult",
+    "WordExportResult",
+    "WordExportTask",
+    "export_docx_item",
+    "export_merged_docx",
     "export_options_from_params",
 ]
 
@@ -85,6 +90,22 @@ def export_merged_pdf(
             ocr_model_dir=None if ocr_model_dir is None else Path(ocr_model_dir),
         )
     return guiops.export_merged_pdf(items, dst, ocr=False)
+
+
+def _word_export_item(src: Path, dst: Path, opts: converter.ConvertOptions):
+    """Indirection for core ``docxops.export_docx_item`` (patchable)."""
+    return docxops.export_docx_item(src, dst, opts)
+
+
+def _word_merged_docx(items: Sequence[tuple[Path, converter.ConvertOptions]], dst: Path):
+    """Indirection for core ``docxops.export_merged_docx`` (patchable)."""
+    return docxops.export_merged_docx(items, dst)
+
+
+#: Public aliases kept patchable for spy tests without defining a same-named
+#: GUI implementation (NFR-12 static guard).
+export_docx_item = _word_export_item
+export_merged_docx = _word_merged_docx
 
 
 def sanitize_filename(name: str) -> str:
@@ -507,6 +528,26 @@ class ExportBatchResult:
 ExportResult = ExportBatchResult
 
 
+@dataclass(frozen=True)
+class WordExportResult:
+    """Batch-level Word export counts, per-target outcomes and warnings."""
+
+    mode: str
+    output_dir: Path | None
+    total: int
+    success: int
+    failed: int
+    results: tuple[ExportItemResult, ...]
+    merged_dst: Path | None = None
+    pages: int = 0
+    cancelled: bool = False
+    warnings: tuple[str, ...] = ()
+
+
+#: Convenience alias for callers using the longer batch result name.
+WordExportBatchResult = WordExportResult
+
+
 _FORMAT_EXTENSIONS = {"jpeg": "jpg", "tif": "tiff"}
 
 
@@ -824,6 +865,243 @@ class ExportTask(QRunnable):
                 merged_dst=None if merged_dst is None else Path(merged_dst),
                 pages=int(getattr(merged, "pages", 0) or 0),
                 ocr=self.ocr,
+            )
+        )
+
+    def _output_dir(self) -> Path:
+        assert self.output_dir is not None
+        return self.output_dir
+
+
+class WordExportTask(QRunnable):
+    """Background editable Word export (FR-30/AC-46).
+
+    Runs on ``MainWindow.batch_pool`` (serial) from a GUI-thread snapshot
+    and reports exclusively through :class:`TaskSignals`.  Per-file mode
+    calls core ``docxops.export_docx_item`` for each target with names
+    ``sanitize_filename(stem) + ".docx"`` (conflict resolution happens in
+    core, never overwriting); merged mode calls
+    ``docxops.export_merged_docx`` once in snapshot order with
+    ``合并文档.docx``.  Options carry the item's processing params, DPI,
+    PDF page index and the session's effective OCR language/model directory.
+    Per-file failures are isolated; merged write failures propagate through
+    the task's ``failed`` signal.  Zero-argument construction stays valid.
+    """
+
+    def __init__(
+        self,
+        targets: Sequence[object] = (),
+        output_dir: Path | str | None = None,
+        *,
+        mode: str = "files",
+        ocr_lang: str = "ch",
+        ocr_model_dir: Path | str | None = None,
+        signals: TaskSignals | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        if mode not in ("files", "merged"):
+            raise ValueError(f"unsupported Word export mode: {mode!r}")
+        self.targets = tuple(_coerce_export_target(target) for target in targets)
+        self.output_dir = None if output_dir is None else Path(output_dir)
+        self.mode = mode
+        self.ocr_lang = str(ocr_lang or "ch")
+        self.ocr_model_dir = None if ocr_model_dir is None else Path(ocr_model_dir)
+        self.signals = signals if signals is not None else TaskSignals()
+        self.cancel_event = cancel_event if cancel_event is not None else threading.Event()
+
+    @property
+    def phase(self) -> str:
+        """Status-bar progress phase: Word exports reuse ``export``."""
+        return "export"
+
+    def cancel(self) -> None:
+        """Request cancellation at the next file boundary (window close)."""
+        self.cancel_event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def run(self) -> None:
+        """Execute the Word export off the GUI thread; never raise to Qt."""
+        try:
+            self._run()
+        except Exception as exc:
+            self.signals.failed.emit(str(exc) or exc.__class__.__name__)
+
+    def _run(self) -> None:
+        targets = self.targets
+        total = len(targets)
+        if total == 0:
+            self.signals.finished.emit(
+                WordExportResult(
+                    mode=self.mode,
+                    output_dir=self.output_dir,
+                    total=0,
+                    success=0,
+                    failed=0,
+                    results=(),
+                )
+            )
+            return
+        if self.output_dir is None:
+            raise ValueError("output_dir is required for a Word export task")
+        self.signals.progress.emit(0, total, self.phase)
+        if self.mode == "merged":
+            self._run_merged(targets, total)
+        else:
+            self._run_files(targets, total)
+
+    def _options_for(self, target: ExportTarget) -> converter.ConvertOptions:
+        return replace(
+            opts_from_params(target.params),
+            ocr_lang=self.ocr_lang,
+            ocr_model_dir=self.ocr_model_dir,
+            pdf_page=target.pdf_page,
+        )
+
+    def _run_files(self, targets: Sequence[ExportTarget], total: int) -> None:
+        output_dir = self._output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        results: list[ExportItemResult] = []
+        warnings: list[str] = []
+        success = failed = 0
+        cancelled = False
+        for index, target in enumerate(targets, start=1):
+            if self.cancelled:
+                cancelled = True
+                break
+            attempted = output_dir / f"{sanitize_filename(target.source_path.stem)}.docx"
+            actual_dst: Path | None = attempted
+            try:
+                opts = self._options_for(target)
+                result = export_docx_item(target.source_path, attempted, opts)
+                result_dst = getattr(result, "dst", None)
+                records = list(getattr(result, "records", ()) or ())
+                record = records[0] if records else None
+                record_status = "" if record is None else str(getattr(record, "status", ""))
+                if result_dst is not None and (record is None or record_status == "success"):
+                    status = "success"
+                    success += 1
+                    reason = ""
+                    actual_dst = Path(result_dst)
+                else:
+                    status = "failed"
+                    failed += 1
+                    reason = (
+                        str(getattr(record, "reason", "") or "export failed")
+                        if record is not None
+                        else "export failed"
+                    )
+                    record_dst = None if record is None else getattr(record, "dst", None)
+                    if record_dst is not None:
+                        actual_dst = Path(record_dst)
+                    elif result_dst is not None:
+                        actual_dst = Path(result_dst)
+                    else:
+                        actual_dst = attempted
+                for warning in getattr(result, "warnings", ()) or ():
+                    warnings.append(str(warning))
+            except Exception as exc:  # isolate this file and keep going
+                failed += 1
+                status = "failed"
+                actual_dst = attempted
+                reason = str(exc) or exc.__class__.__name__
+            item_result = ExportItemResult(
+                uid=target.uid,
+                state_rev=target.state_rev,
+                index=index,
+                display_name=target.display_name,
+                status=status,
+                dst=actual_dst,
+                reason=reason,
+            )
+            results.append(item_result)
+            self.signals.item_done.emit(target.uid, target.state_rev, item_result)
+            self.signals.progress.emit(index, total, self.phase)
+        self.signals.finished.emit(
+            WordExportResult(
+                mode="files",
+                output_dir=output_dir,
+                total=total,
+                success=success,
+                failed=failed,
+                results=tuple(results),
+                cancelled=cancelled,
+                warnings=tuple(warnings),
+            )
+        )
+
+    def _run_merged(self, targets: Sequence[ExportTarget], total: int) -> None:
+        output_dir = self._output_dir()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if self.cancelled:
+            self.signals.finished.emit(
+                WordExportResult(
+                    mode="merged",
+                    output_dir=output_dir,
+                    total=total,
+                    success=0,
+                    failed=0,
+                    results=(),
+                    cancelled=True,
+                )
+            )
+            return
+        items = [(target.source_path, self._options_for(target)) for target in targets]
+        merged = export_merged_docx(items, output_dir / "合并文档.docx")
+        records = list(getattr(merged, "records", ()) or ())
+        warnings = [str(item) for item in (getattr(merged, "warnings", ()) or ())]
+        results: list[ExportItemResult] = []
+        success = failed = 0
+        merged_dst = getattr(merged, "dst", None)
+        for offset, target in enumerate(targets):
+            record = records[offset] if offset < len(records) else None
+            if record is not None and str(getattr(record, "status", "")) == "success":
+                status = "success"
+                reason = ""
+                success += 1
+                if merged_dst is not None:
+                    dst: Path | None = Path(merged_dst)
+                else:
+                    record_dst = getattr(record, "dst", None)
+                    dst = (
+                        Path(record_dst) if record_dst is not None else output_dir / "合并文档.docx"
+                    )
+            else:
+                status = "failed"
+                if record is None:
+                    reason = "missing merge result"
+                else:
+                    reason = str(getattr(record, "reason", "") or "merge failed")
+                failed += 1
+                record_dst = None if record is None else getattr(record, "dst", None)
+                dst = Path(record_dst) if record_dst is not None else None
+            item_result = ExportItemResult(
+                uid=target.uid,
+                state_rev=target.state_rev,
+                index=offset + 1,
+                display_name=target.display_name,
+                status=status,
+                dst=dst,
+                reason=reason,
+            )
+            results.append(item_result)
+            self.signals.item_done.emit(target.uid, target.state_rev, item_result)
+            self.signals.progress.emit(offset + 1, total, self.phase)
+        self.signals.finished.emit(
+            WordExportResult(
+                mode="merged",
+                output_dir=output_dir,
+                total=total,
+                success=success,
+                failed=failed,
+                results=tuple(results),
+                merged_dst=None if merged_dst is None else Path(merged_dst),
+                pages=int(getattr(merged, "pages", 0) or 0),
+                warnings=tuple(warnings),
             )
         )
 

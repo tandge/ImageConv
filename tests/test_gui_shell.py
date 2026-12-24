@@ -212,15 +212,23 @@ def test_ocr_menu_order_radio_group_and_empty_state(qtbot):
     assert [action.text() for action in action_list] == [
         "合并为单个 PDF…",
         "每张图片单独 PDF…",
+        "导出为可编辑 Word…",
         "",
         "OCR 语种:中文(ch)",
         "OCR 语种:English(en)",
         "指定模型目录…",
         "恢复默认模型缓存",
     ]
-    assert action_list[2].isSeparator()
+    assert action_list[3].isSeparator()
     assert not window.actions["menu.ocr.merge"].isEnabled()
     assert not window.actions["menu.ocr.single"].isEnabled()
+    assert window.actions["menu.ocr.word"].isEnabled()
+    assert not window.actions["menu.ocr.word_merge"].isEnabled()
+    assert not window.actions["menu.ocr.word_single"].isEnabled()
+    assert [action.text() for action in window.word_menu.actions()] == [
+        "合并为单个 Word 文档…",
+        "每张图片单独 Word…",
+    ]
     ch = window.actions["menu.ocr.lang.ch"]
     en = window.actions["menu.ocr.lang.en"]
     assert ch.isCheckable() and en.isCheckable()
@@ -653,6 +661,9 @@ def test_strings_required_keys_and_dialog_filter():
         "menu.convert.pdf_merge",
         "menu.ocr.merge",
         "menu.ocr.single",
+        "menu.ocr.word",
+        "menu.ocr.word_merge",
+        "menu.ocr.word_single",
         "menu.ocr.lang.ch",
         "menu.ocr.lang.en",
         "status.ocr.lang.joiner",
@@ -675,6 +686,9 @@ def test_strings_required_keys_and_dialog_filter():
         "export.pdf_merge_done",
         "export.ocr_single_done",
         "export.ocr_merge_done",
+        "export.word_single_done",
+        "export.word_merge_done",
+        "word.table_fallback",
         "restore.selected_done",
         "restore.all_done",
         "restore.none",

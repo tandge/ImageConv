@@ -78,6 +78,8 @@ from imgconv.gui.workers import (
     ProcessTarget,
     ProcessTask,
     TaskSignals,
+    WordExportResult,
+    WordExportTask,
 )
 
 __all__ = ["MainWindow", "StatusBar"]
@@ -104,6 +106,8 @@ _EXECUTION_ACTION_KEYS = (
     "menu.convert.pdf_merge",
     "menu.ocr.merge",
     "menu.ocr.single",
+    "menu.ocr.word_merge",
+    "menu.ocr.word_single",
     "menu.process.settings",
     "menu.restore.selected",
     "menu.restore.all",
@@ -112,6 +116,7 @@ _ALWAYS_ENABLED_ACTION_KEYS = (
     "menu.import.file",
     "menu.import.dir",
     "menu.convert.pdf",
+    "menu.ocr.word",
     "menu.ocr.lang.ch",
     "menu.ocr.lang.en",
     "menu.ocr.model_dir",
@@ -555,6 +560,11 @@ class MainWindow(QMainWindow):
         self.export_signals.finished.connect(self._on_export_finished)
         self.export_signals.failed.connect(self._on_export_failed)
         self._active_export_tasks: list[ExportTask] = []
+        self.word_signals = TaskSignals(self)
+        self.word_signals.progress.connect(self._on_word_export_progress)
+        self.word_signals.finished.connect(self._on_word_export_finished)
+        self.word_signals.failed.connect(self._on_word_export_failed)
+        self._active_word_tasks = self._active_export_tasks
         self.thumbnails = thumbnails if thumbnails is not None else ThumbnailManager(self)
         self.thumbnail_manager = self.thumbnails
         self.thumb_pool = self.thumbnails.thumb_pool
@@ -743,6 +753,17 @@ class MainWindow(QMainWindow):
         single = self._add_action(menu, "menu.ocr.single")
         merge.triggered.connect(self._on_ocr_merge_triggered)
         single.triggered.connect(self._on_ocr_single_triggered)
+        word_menu = QMenu(strings.STRINGS["menu.ocr.word"], menu)
+        self._style_menu(word_menu)
+        word_merge = self._add_action(word_menu, "menu.ocr.word_merge")
+        word_merge.triggered.connect(self._on_ocr_word_merge_triggered)
+        word_single = self._add_action(word_menu, "menu.ocr.word_single")
+        word_single.triggered.connect(self._on_ocr_word_single_triggered)
+        word_action = menu.addMenu(word_menu)
+        word_action.setText(strings.STRINGS["menu.ocr.word"])
+        self.actions["menu.ocr.word"] = word_action
+        self.word_menu = word_menu
+        self.word_action = word_action
         menu.addSeparator()
         self.ocr_lang_group = QActionGroup(self)
         # OCR languages are multi-select (Issue #69): checkboxes are independent
@@ -1237,6 +1258,12 @@ class MainWindow(QMainWindow):
     def _on_ocr_single_triggered(self, *_args: object) -> None:
         self._run_export("pdf", merged=False, ocr=True)
 
+    def _on_ocr_word_merge_triggered(self, *_args: object) -> None:
+        self._run_word_export(merged=True)
+
+    def _on_ocr_word_single_triggered(self, *_args: object) -> None:
+        self._run_word_export(merged=False)
+
     def _export_target_snapshot(self) -> list[ExportTarget]:
         """Snapshot targets in model order (selected subset or all rows)."""
         targets: list[ExportTarget] = []
@@ -1373,6 +1400,118 @@ class MainWindow(QMainWindow):
         self.notice_bar.show_notice("\n".join([summary, *failure_lines]), level)
 
     def _on_export_failed(self, message: str) -> None:
+        if self._active_export_tasks:
+            self._active_export_tasks.pop(0)
+        self.status_bar.clear_progress()
+        reason = message or "export failed"
+        self.notice_bar.show_notice(strings.get("export.failed_global", reason=reason), "error")
+
+    # --- editable Word export flow (FR-30/AC-46; ARCHITECTURE §11.12) ------
+
+    def _run_word_export(self, *, merged: bool) -> None:
+        if self.is_list_empty():
+            return
+        targets = self._export_target_snapshot()
+        if not targets:
+            return
+        ocr_lang = self.ocr_lang
+        ocr_model_dir = self.effective_ocr_model_dir()
+        selected = self.dialog_provider.pick_output_directory(self)
+        if selected is None:
+            return
+        self._start_word_export(
+            targets,
+            Path(selected),
+            merged=merged,
+            ocr_lang=ocr_lang,
+            ocr_model_dir=ocr_model_dir,
+        )
+
+    def _start_word_export(
+        self,
+        targets: list[ExportTarget],
+        output_dir: Path,
+        *,
+        merged: bool = False,
+        ocr_lang: str = "ch",
+        ocr_model_dir: Path | None = None,
+    ) -> None:
+        if not targets:
+            return
+        self.status_bar.set_progress("export", 0, len(targets))
+        task = WordExportTask(
+            targets,
+            output_dir,
+            mode="merged" if merged else "files",
+            ocr_lang=ocr_lang,
+            ocr_model_dir=ocr_model_dir,
+            signals=self.word_signals,
+        )
+        self._active_export_tasks.append(task)
+        self.batch_pool.start(task)
+
+    def _on_word_export_progress(self, done: int, total: int, phase: str) -> None:
+        self.status_bar.set_progress(phase or "export", done, total)
+
+    def _on_word_export_finished(self, result: object) -> None:
+        if self._active_export_tasks:
+            self._active_export_tasks.pop(0)
+        self.status_bar.clear_progress()
+        if not isinstance(result, WordExportResult):
+            return
+        failure_lines = self._export_failure_lines(result)
+        if result.mode == "merged":
+            self._finish_word_merged_export(result, failure_lines)
+            return
+        summary = strings.get(
+            "export.word_single_done",
+            success=result.success,
+            failed=result.failed,
+            output_dir="" if result.output_dir is None else str(result.output_dir),
+        )
+        warning_line = strings.STRINGS["word.table_fallback"] if result.warnings else ""
+        lines = [summary, *failure_lines]
+        if warning_line:
+            lines.append(warning_line)
+        if result.failed == 0 and result.success > 0 and not result.warnings:
+            level = "success"
+        elif result.success > 0:
+            level = "warning"
+        else:
+            level = "error"
+        self.notice_bar.show_notice("\n".join(lines), level)
+
+    def _finish_word_merged_export(
+        self, result: WordExportResult, failure_lines: list[str]
+    ) -> None:
+        warning_line = strings.STRINGS["word.table_fallback"] if result.warnings else ""
+        if result.merged_dst is None or result.pages <= 0:
+            reason = next(
+                (
+                    entry.reason
+                    for entry in result.results
+                    if entry.status != "success" and entry.reason
+                ),
+                "no valid pages",
+            )
+            text = strings.get("export.failed_global", reason=reason)
+            lines = [text, *failure_lines]
+            if warning_line:
+                lines.append(warning_line)
+            self.notice_bar.show_notice("\n".join(lines), "error")
+            return
+        summary = strings.get(
+            "export.word_merge_done",
+            path=str(result.merged_dst),
+            pages=result.pages,
+        )
+        lines = [summary, *failure_lines]
+        if warning_line:
+            lines.append(warning_line)
+        level = "warning" if (result.failed > 0 or result.warnings) else "success"
+        self.notice_bar.show_notice("\n".join(lines), level)
+
+    def _on_word_export_failed(self, message: str) -> None:
         if self._active_export_tasks:
             self._active_export_tasks.pop(0)
         self.status_bar.clear_progress()

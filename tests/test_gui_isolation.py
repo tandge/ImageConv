@@ -21,6 +21,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 QT_ROOTS = {"PySide6", "PySide2", "PyQt5", "PyQt6"}
 PDFIUM_ROOTS = {"pypdfium2", "pypdfium2_raw"}
+DOCX_ROOTS = {"docx", "lxml"}
 
 
 def _env() -> dict[str, str]:
@@ -72,8 +73,15 @@ def test_isolation_test_module_does_not_import_qt():
     assert not (roots & QT_ROOTS)
 
 
-def _pypdfium_import_contexts(path: Path) -> list[tuple[str, bool]]:
-    """Return ``(file, inside_function)`` for every pypdfium import node."""
+def test_docxops_test_module_does_not_import_qt_or_gui():
+    path = ROOT / "tests" / "test_docxops.py"
+    roots = _imported_roots(path)
+    assert not (roots & QT_ROOTS)
+    assert "imgconv.gui" not in path.read_text(encoding="utf-8")
+
+
+def _import_contexts(path: Path, roots: set[str]) -> list[tuple[str, bool]]:
+    """Return ``(file, inside_function)`` for every matching import node."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     found: list[tuple[str, bool]] = []
 
@@ -82,16 +90,26 @@ def _pypdfium_import_contexts(path: Path) -> list[tuple[str, bool]]:
             inside_function = True
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.split(".")[0] in PDFIUM_ROOTS:
+                if alias.name.split(".")[0] in roots:
                     found.append((path.name, inside_function))
         elif isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.split(".")[0] in PDFIUM_ROOTS:
+            if node.module.split(".")[0] in roots:
                 found.append((path.name, inside_function))
         for child in ast.iter_child_nodes(node):
             _visit(child, inside_function)
 
     _visit(tree, False)
     return found
+
+
+def _pypdfium_import_contexts(path: Path) -> list[tuple[str, bool]]:
+    """Return ``(file, inside_function)`` for every pypdfium import node."""
+    return _import_contexts(path, PDFIUM_ROOTS)
+
+
+def _docx_import_contexts(path: Path) -> list[tuple[str, bool]]:
+    """Return ``(file, inside_function)`` for every docx/lxml import node."""
+    return _import_contexts(path, DOCX_ROOTS)
 
 
 def test_pypdfium2_is_only_lazily_imported_inside_core_pdfimport():
@@ -109,6 +127,26 @@ def test_gui_sources_never_reference_pypdfium2_directly():
     for path in sorted((ROOT / "src" / "imgconv" / "gui").glob("*.py")):
         text = path.read_text(encoding="utf-8")
         if "pypdfium2" in text or _pypdfium_import_contexts(path):
+            offenders.append(str(path.relative_to(ROOT)))
+    assert offenders == []
+
+
+def test_docx_is_only_lazily_imported_inside_core_docxops():
+    contexts: list[tuple[str, bool]] = []
+    for folder in ("cli", "core"):
+        for path in sorted((ROOT / "src" / "imgconv" / folder).glob("*.py")):
+            contexts.extend(_docx_import_contexts(path))
+    assert contexts, "expected lazy imports in core/docxops.py"
+    assert all(inside_function for _name, inside_function in contexts)
+    assert {name for name, _inside in contexts} == {"docxops.py"}
+
+
+def test_gui_sources_never_import_docx_or_lxml_directly():
+    offenders = []
+    for path in sorted((ROOT / "src" / "imgconv" / "gui").glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        roots = _imported_roots(path)
+        if roots & DOCX_ROOTS or "lxml" in text:
             offenders.append(str(path.relative_to(ROOT)))
     assert offenders == []
 
@@ -187,10 +225,37 @@ def test_cli_version_subprocess_does_not_load_qt():
         "bad = sorted(n for n in sys.modules if n.split('.')[0] in "
         "{'PySide6', 'PySide2', 'PyQt5', 'PyQt6'})\n"
         "assert not bad, bad\n"
+        "bad_docx = sorted(n for n in sys.modules if n.split('.')[0] in "
+        "{'docx', 'lxml'})\n"
+        "assert not bad_docx, bad_docx\n"
     )
     completed = _run(code)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "1.4.0" in completed.stdout
+
+
+def test_cli_and_core_subprocesses_do_not_load_docx_or_lxml(tmp_path: Path):
+    src = tmp_path / "sample.png"
+    Image.new("RGB", (8, 6), (12, 34, 56)).save(src, format="PNG")
+    dst_dir = tmp_path / "out"
+    dst_dir.mkdir()
+    code = (
+        "import sys\n"
+        "from imgconv.cli.main import main\n"
+        f"rc = main(['-i', {str(src)!r}, '-o', {str(dst_dir)!r}, '-f', 'jpg'])\n"
+        "assert rc == 0, rc\n"
+        "from imgconv.core import docxops, guiops\n"
+        "assert docxops.TABLE_FALLBACK_WARNING\n"
+        "items = guiops.inspect_import_paths([\n"
+        f"    __import__('pathlib').Path({str(src)!r})], include_pdf=True)\n"
+        "assert [c.status for c in items] == ['ok']\n"
+        "bad = sorted(n for n in sys.modules if n.split('.')[0] in "
+        "{'docx', 'lxml'})\n"
+        "assert not bad, bad\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (dst_dir / "sample.jpg").exists()
 
 
 def test_cli_convert_subprocess_does_not_load_qt(tmp_path: Path):
@@ -244,6 +309,9 @@ def test_gui_data_modules_import_without_loading_qt():
         "bad = sorted(n for n in sys.modules if n.split('.')[0] in "
         "{'PySide6', 'PySide2', 'PyQt5', 'PyQt6'})\n"
         "assert not bad, bad\n"
+        "bad_docx = sorted(n for n in sys.modules if n.split('.')[0] in "
+        "{'docx', 'lxml'})\n"
+        "assert not bad_docx, bad_docx\n"
     )
     completed = _run(code)
     assert completed.returncode == 0, completed.stdout + completed.stderr

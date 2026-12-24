@@ -39,13 +39,10 @@ from __future__ import annotations
 import base64
 import io
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from lxml import etree
 from PIL import Image
-from reportlab.graphics import renderPM
-from reportlab.lib.colors import Color
-from svglib.svglib import svg2rlg
 
 from imgconv.core.errors import DecodeError, EncodeError, FileSystemError
 from imgconv.core.preprocess import normalize_color_mode
@@ -60,9 +57,6 @@ __all__ = [
 
 #: Render width for SVGs without declared intrinsic size (ADR-15).
 DEFAULT_WIDTH = 1024
-
-#: Fully transparent canvas background so alpha survives rasterisation.
-_TRANSPARENT_BG = Color(0, 0, 0, alpha=0)
 
 #: NFR-04 red line: embedded scripts are forbidden.
 _SCRIPT_TAG = re.compile(r"<script[\s>/]", re.IGNORECASE)
@@ -115,13 +109,13 @@ def _reject_forbidden_resources(path: Path, text: str) -> None:
 def _inspect_root(path: Path) -> tuple[str | None, str | None, str | None]:
     """Return the SVG root's ``(width, height, viewBox)`` attribute strings.
 
-    lxml (svglib's own parser) resolves the XML encoding from the prolog,
-    so encoding handling matches what svglib will do.  Raises DecodeError
-    for malformed XML (FR-08).
+    The standard-library parser resolves the XML encoding from the prolog
+    without importing ``lxml`` (which is only loaded lazily by svglib when
+    actually rasterising).  Raises DecodeError for malformed XML (FR-08).
     """
     try:
-        root = etree.parse(str(path)).getroot()
-    except etree.XMLSyntaxError as exc:
+        root = ET.parse(str(path)).getroot()
+    except ET.ParseError as exc:
         raise DecodeError(path, f"cannot parse SVG: {exc}") from exc
     return root.get("width"), root.get("height"), root.get("viewBox")
 
@@ -206,6 +200,11 @@ def rasterize_svg(path: Path, scale: float = 1.0) -> Image.Image:
         raise FileSystemError(path, f"cannot read file: {exc}") from exc
     _reject_forbidden_resources(path, raw.decode("latin-1"))
     width_attr, height_attr, viewbox_attr = _inspect_root(path)
+    # svglib pulls in lxml and reportlab; keep them off CLI/startup imports.
+    from reportlab.graphics import renderPM
+    from reportlab.lib.colors import Color
+    from svglib.svglib import svg2rlg
+
     try:
         drawing = svg2rlg(str(path))
     except Exception as exc:  # svglib/lxml internal failures must stay FR-08
@@ -213,7 +212,10 @@ def rasterize_svg(path: Path, scale: float = 1.0) -> Image.Image:
     _size_drawing(drawing, width_attr, height_attr, viewbox_attr, scale)
     try:
         return renderPM.drawToPIL(
-            drawing, bg=_TRANSPARENT_BG, backend="rlPyCairo", backendFmt="RGBA"
+            drawing,
+            bg=Color(0, 0, 0, alpha=0),
+            backend="rlPyCairo",
+            backendFmt="RGBA",
         )
     except Exception as exc:  # render failures (incl. huge canvases) stay FR-08
         raise DecodeError(path, f"cannot rasterise SVG: {exc}") from exc

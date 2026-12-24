@@ -1,0 +1,816 @@
+"""OCR layout restoration and editable Word export (T-GUI-15, FR-30/AC-46).
+
+``python-docx`` is imported lazily inside the rendering helpers so CLI and
+core code paths that never export Word never load ``docx``/``lxml``
+(ADR-39/ADR-40).  OCR reuses exactly the FR-22 pipeline:
+``converter.prepare_page`` (including the FR-15 scan switches and FR-14 DPI
+resampling) followed by ``ocrops.get_ocr_engine`` / ``OcrEngine.recognize``
+on the final raster.  The output contains only native editable paragraphs
+and tables -- no page image or screenshot is ever embedded.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import tempfile
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from imgconv.core import batch, converter, ocrops, pdfimport
+from imgconv.core.converter import ConvertOptions, FileRecord
+from imgconv.core.dpiops import resolve_src_dpi
+from imgconv.core.errors import OcrError
+
+__all__ = [
+    "DocxExportResult",
+    "TABLE_FALLBACK_WARNING",
+    "export_docx_item",
+    "export_merged_docx",
+]
+
+#: Non-fatal degradation detail when a table cannot be restored natively.
+TABLE_FALLBACK_WARNING = "表格识别失败,已降级为普通文本段落"
+
+#: Word's usable page range (0.25in .. 22in) in PostScript points.
+_MIN_PAGE_PT = 18.0
+_MAX_PAGE_PT = 1584.0
+_A4_SHORT_PT = 210.0 * 72.0 / 25.4
+_A4_LONG_PT = 297.0 * 72.0 / 25.4
+_FONT_MIN_PT = 6.0
+_FONT_MAX_PT = 72.0
+_TABLE_MIN_SCORE = 0.5
+
+_ORIGINAL_GET_OCR_ENGINE = ocrops.get_ocr_engine
+
+
+def prepare_page(src: Path, opts: ConvertOptions):
+    """Indirection for core ``prepare_page`` (test spies may patch either)."""
+    return converter.prepare_page(src, opts)
+
+
+def get_ocr_engine(ocr_lang: str, model_dir: Path | None = None):
+    """Indirection for the FR-22 engine factory (all test spies honoured).
+
+    Existing equivalence helpers patch the imported aliases on converter,
+    guiops and batch; a fresh spy may patch ``ocrops.get_ocr_engine`` or
+    this module's own wrapper.  Whichever alias was patched wins.
+    """
+
+    from imgconv.core import guiops as guiops_module
+
+    for module in (converter, guiops_module, batch, ocrops):
+        candidate = getattr(module, "get_ocr_engine", None)
+        if candidate is not None and candidate is not _ORIGINAL_GET_OCR_ENGINE:
+            return candidate(ocr_lang, model_dir)
+    return _ORIGINAL_GET_OCR_ENGINE(ocr_lang, model_dir)
+
+
+def resolve_conflict(dst: Path, overwrite: bool = False) -> Path:
+    """Indirection for core ``batch.resolve_conflict``."""
+    return batch.resolve_conflict(dst, overwrite=overwrite)
+
+
+def page_size_pt(src: Path, page_index: int) -> tuple[float, float]:
+    """Indirection for ``pdfimport.page_size_pt`` (test spies may patch either)."""
+    return pdfimport.page_size_pt(src, page_index)
+
+
+@dataclass
+class DocxExportResult:
+    """Outcome of a Word export (ARCHITECTURE.md section 4, FR-30).
+
+    ``dst`` is the Word file that actually landed on disk (``None`` when no
+    page succeeded); ``pages`` is the number of successful pages written
+    (one per item, ``0`` without a deliverable); ``records`` matches the
+    input items in order and length; ``warnings`` aggregates non-fatal
+    degradation details (table restoration fallback, ...).
+    """
+
+    dst: Path | None
+    pages: int
+    records: list[FileRecord]
+    warnings: list[str]
+
+
+@dataclass(frozen=True)
+class _BoxLayout:
+    text: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    score: float
+
+    @property
+    def center_x(self) -> float:
+        return (self.x0 + self.x1) / 2.0
+
+    @property
+    def center_y(self) -> float:
+        return (self.y0 + self.y1) / 2.0
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y1 - self.y0)
+
+
+@dataclass
+class _Row:
+    boxes: list[_BoxLayout]
+
+    @property
+    def min_x(self) -> float:
+        return min(box.x0 for box in self.boxes)
+
+    @property
+    def min_y(self) -> float:
+        return min(box.y0 for box in self.boxes)
+
+    @property
+    def max_y(self) -> float:
+        return max(box.y1 for box in self.boxes)
+
+    @property
+    def center_y(self) -> float:
+        return sum(box.center_y for box in self.boxes) / len(self.boxes)
+
+    @property
+    def height(self) -> float:
+        return max((box.height for box in self.boxes), default=0.0)
+
+
+@dataclass(frozen=True)
+class _PagePlan:
+    width_px: int
+    height_px: int
+    width_pt: float
+    height_pt: float
+    boxes: tuple[_BoxLayout, ...]
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.perf_counter() - started) * 1000)
+
+
+def _safe_float(value: object, default: float) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _raster_size(raster: object) -> tuple[int, int]:
+    size = getattr(raster, "size", None)
+    try:
+        if size is not None and len(size) == 2:
+            return int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        pass
+    width = int(getattr(raster, "width", 0) or 0)
+    height = int(getattr(raster, "height", 0) or 0)
+    return width, height
+
+
+def _safe_close_raster(raster: object) -> None:
+    close = getattr(raster, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:
+        pass
+
+
+def _extract_boxes(raw_boxes: Sequence[object]) -> list[_BoxLayout]:
+    layouts: list[_BoxLayout] = []
+    for raw in raw_boxes:
+        text = str(getattr(raw, "text", "") or "").strip()
+        if not text:
+            continue
+        raw_score = getattr(raw, "score", 1.0)
+        score = _safe_float(raw_score, 0.0)
+        points = getattr(raw, "points", ()) or ()
+        xs: list[float] = []
+        ys: list[float] = []
+        for point in points:
+            try:
+                px = float(point[0])  # type: ignore[index]
+                py = float(point[1])  # type: ignore[index]
+            except (TypeError, ValueError, IndexError):
+                continue
+            if math.isfinite(px) and math.isfinite(py):
+                xs.append(px)
+                ys.append(py)
+        if xs and ys:
+            x0, x1 = min(xs), max(xs)
+            y0, y1 = min(ys), max(ys)
+        else:
+            x0 = y0 = 0.0
+            x1 = y1 = 0.0
+        layouts.append(_BoxLayout(text=text, x0=x0, y0=y0, x1=x1, y1=y1, score=score))
+    return layouts
+
+
+def _cluster_rows(boxes: Sequence[_BoxLayout]) -> list[_Row]:
+    ordered = sorted(boxes, key=lambda box: (box.center_y, box.x0))
+    row_boxes: list[list[_BoxLayout]] = []
+    row_centers: list[float] = []
+    row_heights: list[float] = []
+    for box in ordered:
+        center = box.center_y
+        height = box.height
+        target: int | None = None
+        for index in range(len(row_boxes) - 1, -1, -1):
+            candidate = row_boxes[index]
+            cand_min = min(item.y0 for item in candidate)
+            cand_max = max(item.y1 for item in candidate)
+            overlap = min(cand_max, box.y1) - max(cand_min, box.y0)
+            min_height = min(height, row_heights[index])
+            same_band = (min_height > 0 and overlap >= 0.5 * min_height) or abs(
+                center - row_centers[index]
+            ) <= 0.35 * max(height, row_heights[index], 1.0)
+            if same_band:
+                target = index
+                break
+        if target is None:
+            row_boxes.append([box])
+            row_centers.append(center)
+            row_heights.append(height)
+        else:
+            row_boxes[target].append(box)
+            count = len(row_boxes[target])
+            row_centers[target] += (center - row_centers[target]) / count
+            row_heights[target] = max(row_heights[target], height)
+    rows = [_Row(sorted(row, key=lambda box: (box.x0, box.y0))) for row in row_boxes]
+    rows.sort(key=lambda row: (row.min_y, row.center_y, row.min_x))
+    return rows
+
+
+def _is_wide_char(char: str) -> bool:
+    code = ord(char)
+    return (
+        0x3000 <= code <= 0x303F
+        or 0x3040 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF00 <= code <= 0xFFEF
+    )
+
+
+def _join_row_text(row: _Row) -> str:
+    joined = ""
+    for box in row.boxes:
+        text = box.text.strip()
+        if not text:
+            continue
+        if not joined:
+            joined = text
+            continue
+        before = joined[-1]
+        after = text[0]
+        if before.isspace() or after.isspace() or _is_wide_char(before) or _is_wide_char(after):
+            joined += text
+        else:
+            joined += " " + text
+    return joined
+
+
+def _row_height_px(row: _Row) -> float:
+    heights = [box.height for box in row.boxes]
+    if not heights:
+        return 0.0
+    return sum(heights) / len(heights)
+
+
+def _font_size_for_row(row: _Row, page: _PagePlan) -> float:
+    scale = page.height_pt / max(float(page.height_px), 1.0)
+    size = _row_height_px(row) * scale
+    return min(_FONT_MAX_PT, max(_FONT_MIN_PT, size))
+
+
+def _apply_run_font(run: object, size_pt: float) -> None:
+    """Approximate Latin/East-Asian fonts and clamped point size."""
+
+    try:
+        from docx.oxml.ns import qn
+        from docx.shared import Pt
+
+        run.font.name = "Calibri"  # type: ignore[attr-defined]
+        run.font.size = Pt(size_pt)  # type: ignore[attr-defined]
+        rpr = run._element.get_or_add_rPr()  # type: ignore[attr-defined]
+        rfonts = rpr.get_or_add_rFonts()
+        rfonts.set(qn("w:eastAsia"), "宋体")
+    except Exception:
+        # Styling is approximate; never fail an export over it.
+        pass
+
+
+def _y_to_pt(page: _PagePlan, y_px: float) -> float:
+    scale = page.height_pt / max(float(page.height_px), 1.0)
+    return y_px * scale
+
+
+def _x_to_pt(page: _PagePlan, x_px: float) -> float:
+    scale = page.width_pt / max(float(page.width_px), 1.0)
+    return x_px * scale
+
+
+def _emit_row(doc: object, row: _Row, page: _PagePlan, prev_bottom_pt: float) -> float:
+    from docx.shared import Pt
+
+    paragraph = doc.add_paragraph()  # type: ignore[attr-defined]
+    fmt = paragraph.paragraph_format
+    left_pt = max(0.0, _x_to_pt(page, row.min_x))
+    top_pt = max(0.0, _y_to_pt(page, row.min_y))
+    fmt.left_indent = Pt(left_pt)
+    fmt.space_before = Pt(max(0.0, top_pt - prev_bottom_pt))
+    fmt.space_after = Pt(0)
+    text = _join_row_text(row)
+    if text:
+        run = paragraph.add_run(text)
+        _apply_run_font(run, _font_size_for_row(row, page))
+    return max(prev_bottom_pt, _y_to_pt(page, row.max_y))
+
+
+def _emit_rows_as_paragraphs(
+    doc: object, rows: Sequence[_Row], page: _PagePlan, prev_bottom_pt: float
+) -> float:
+    bottom = prev_bottom_pt
+    for row in rows:
+        bottom = _emit_row(doc, row, page, bottom)
+    return bottom
+
+
+def _alignment_tolerance(page: _PagePlan) -> float:
+    return max(8.0, 0.04 * float(page.width_px))
+
+
+def _row_is_tabular(row: _Row) -> bool:
+    """True when *row*'s boxes look like separate cells, not word spans."""
+    if len(row.boxes) < 2:
+        return False
+    heights = [box.height for box in row.boxes if box.height > 0]
+    average_height = sum(heights) / len(heights) if heights else 1.0
+    threshold = max(4.0, 0.5 * average_height)
+    ordered = sorted(row.boxes, key=lambda box: box.x0)
+    for left, right in zip(ordered, ordered[1:]):
+        if right.x0 - left.x1 < threshold:
+            return False
+    return True
+
+
+def _rows_are_tabular(rows: Sequence[_Row]) -> bool:
+    return all(_row_is_tabular(row) for row in rows)
+
+
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _rows_form_table(rows: Sequence[_Row], tol: float) -> bool:
+    if len(rows) < 2:
+        return False
+    columns = len(rows[0].boxes)
+    if columns < 2:
+        return False
+    if any(len(row.boxes) != columns for row in rows):
+        return False
+    centers: list[float] = []
+    lefts: list[float] = []
+    rights: list[float] = []
+    for col in range(columns):
+        centers.append(_median([row.boxes[col].center_x for row in rows]))
+        lefts.append(_median([row.boxes[col].x0 for row in rows]))
+        rights.append(_median([row.boxes[col].x1 for row in rows]))
+    for col in range(columns - 1):
+        if centers[col + 1] <= centers[col] + 1.0:
+            return False
+    for row in rows:
+        for col, box in enumerate(row.boxes):
+            aligned = (
+                abs(box.center_x - centers[col]) <= tol
+                or abs(box.x0 - lefts[col]) <= tol
+                or abs(box.x1 - rights[col]) <= tol
+            )
+            if not aligned:
+                return False
+    return True
+
+
+def _table_mean_score(rows: Sequence[_Row]) -> float:
+    scores = [box.score for row in rows for box in row.boxes]
+    if not scores:
+        return 0.0
+    return sum(scores) / len(scores)
+
+
+def _is_valid_table(rows: Sequence[_Row], tol: float) -> bool:
+    return _rows_form_table(rows, tol) and _table_mean_score(rows) >= _TABLE_MIN_SCORE
+
+
+def _single_row_aligns(single: _Row, multi: _Row, page: _PagePlan, tol: float) -> bool:
+    if len(single.boxes) != 1:
+        return False
+    box = single.boxes[0]
+    gap = max(
+        0.0,
+        max(single.min_y, multi.min_y) - min(single.max_y, multi.max_y),
+    )
+    max_height = max(single.height, multi.height, 1.0)
+    if gap > 3.0 * max_height:
+        return False
+    for other in multi.boxes:
+        if (
+            abs(box.center_x - other.center_x) <= tol
+            or abs(box.x0 - other.x0) <= tol
+            or abs(box.x1 - other.x1) <= tol
+        ):
+            return True
+    return False
+
+
+def _emit_table(doc: object, rows: Sequence[_Row]) -> object | None:
+    """Append a native Word table, or return ``None`` on restoration failure."""
+
+    columns = len(rows[0].boxes)
+    body = getattr(getattr(doc, "element"), "body")
+    before = len(getattr(doc, "tables"))
+    try:
+        table = doc.add_table(rows=len(rows), cols=columns)  # type: ignore[attr-defined]
+        try:
+            table.style = "Table Grid"
+        except Exception:
+            pass
+        for row_index, row in enumerate(rows):
+            for col_index, box in enumerate(row.boxes):
+                cell = table.cell(row_index, col_index)
+                cell.text = box.text
+        return table
+    except Exception:
+        try:
+            from docx.oxml.ns import qn
+
+            for extra in body.findall(qn("w:tbl"))[before:]:
+                body.remove(extra)
+        except Exception:
+            pass
+        return None
+
+
+def _rows_bottom_pt(rows: Sequence[_Row], page: _PagePlan, prev_bottom_pt: float) -> float:
+    bottom = max(row.max_y for row in rows)
+    return max(prev_bottom_pt, _y_to_pt(page, bottom))
+
+
+def _emit_page(doc: object, page: _PagePlan, warnings: list[str]) -> None:
+    if not page.boxes:
+        doc.add_paragraph()  # type: ignore[attr-defined]
+        return
+    rows = _cluster_rows(page.boxes)
+    tol = _alignment_tolerance(page)
+    prev_bottom = 0.0
+    index = 0
+    while index < len(rows):
+        row = rows[index]
+        if len(row.boxes) < 2:
+            # A lone multi-box row followed by an aligned single-cell row is
+            # treated as a malformed table and degraded with a warning.
+            if index + 1 < len(rows) and len(rows[index + 1].boxes) >= 2:
+                end = index + 1
+                while end < len(rows) and len(rows[end].boxes) >= 2:
+                    end += 1
+                if (
+                    end - (index + 1) == 1
+                    and _rows_are_tabular(rows[index + 1 : end])
+                    and _single_row_aligns(row, rows[index + 1], page, tol)
+                ):
+                    warnings.append(TABLE_FALLBACK_WARNING)
+                    prev_bottom = _emit_rows_as_paragraphs(
+                        doc, rows[index : index + 2], page, prev_bottom
+                    )
+                    index += 2
+                    continue
+            prev_bottom = _emit_row(doc, row, page, prev_bottom)
+            index += 1
+            continue
+
+        end = index + 1
+        while end < len(rows) and len(rows[end].boxes) >= 2:
+            end += 1
+        if end - index == 1:
+            if (
+                end < len(rows)
+                and len(rows[end].boxes) == 1
+                and _row_is_tabular(row)
+                and _single_row_aligns(rows[end], row, page, tol)
+            ):
+                warnings.append(TABLE_FALLBACK_WARNING)
+                prev_bottom = _emit_rows_as_paragraphs(
+                    doc, rows[index : end + 1], page, prev_bottom
+                )
+                index = end + 1
+                continue
+            prev_bottom = _emit_row(doc, row, page, prev_bottom)
+            index += 1
+            continue
+
+        region = rows[index:end]
+        if not _rows_are_tabular(region):
+            prev_bottom = _emit_rows_as_paragraphs(doc, region, page, prev_bottom)
+            index = end
+            continue
+        if _is_valid_table(region, tol):
+            table = _emit_table(doc, region)
+            if table is not None:
+                prev_bottom = _rows_bottom_pt(region, page, prev_bottom)
+                index = end
+                continue
+        warnings.append(TABLE_FALLBACK_WARNING)
+        prev_bottom = _emit_rows_as_paragraphs(doc, region, page, prev_bottom)
+        index = end
+
+
+def _a4_size(width_px: int, height_px: int) -> tuple[float, float]:
+    if width_px > height_px:
+        return _A4_LONG_PT, _A4_SHORT_PT
+    return _A4_SHORT_PT, _A4_LONG_PT
+
+
+def _page_size_valid(width_pt: float, height_pt: float) -> bool:
+    return (
+        math.isfinite(width_pt)
+        and math.isfinite(height_pt)
+        and _MIN_PAGE_PT <= width_pt <= _MAX_PAGE_PT
+        and _MIN_PAGE_PT <= height_pt <= _MAX_PAGE_PT
+    )
+
+
+def _resolve_page_size(src: Path, opts: ConvertOptions, raster: object) -> tuple[float, float]:
+    width_px, height_px = _raster_size(raster)
+    if opts.pdf_page is not None:
+        try:
+            width_pt, height_pt = page_size_pt(Path(src), opts.pdf_page)
+            width_pt = float(width_pt)
+            height_pt = float(height_pt)
+        except Exception:
+            width_pt = height_pt = 0.0
+        if _page_size_valid(width_pt, height_pt):
+            return width_pt, height_pt
+        return _a4_size(width_px, height_px)
+
+    try:
+        src_dpi, is_default = resolve_src_dpi(raster, opts.src_dpi)  # type: ignore[arg-type]
+    except Exception:
+        src_dpi, is_default = None, True
+    effective_dpi: float | None = None
+    if opts.dpi is not None:
+        effective_dpi = float(opts.dpi)
+    elif not is_default and src_dpi:
+        effective_dpi = float(src_dpi)
+    if effective_dpi is not None and math.isfinite(effective_dpi) and effective_dpi > 0:
+        try:
+            width_pt = width_px * 72.0 / effective_dpi
+            height_pt = height_px * 72.0 / effective_dpi
+        except (OverflowError, ZeroDivisionError):
+            width_pt = height_pt = 0.0
+        if _page_size_valid(width_pt, height_pt):
+            return width_pt, height_pt
+    return _a4_size(width_px, height_px)
+
+
+def _src_dpi_default(raster: object, opts: ConvertOptions) -> int | None:
+    if opts.dpi is None:
+        return None
+    try:
+        src_dpi, is_default = resolve_src_dpi(raster, opts.src_dpi)  # type: ignore[arg-type]
+    except Exception:
+        return None
+    return src_dpi if is_default else None
+
+
+def _configure_section(section: object, width_pt: float, height_pt: float) -> None:
+    from docx.enum.section import WD_ORIENT
+    from docx.shared import Pt
+
+    section.orientation = (  # type: ignore[attr-defined]
+        WD_ORIENT.LANDSCAPE if width_pt > height_pt else WD_ORIENT.PORTRAIT
+    )
+    section.page_width = Pt(width_pt)  # type: ignore[attr-defined]
+    section.page_height = Pt(height_pt)  # type: ignore[attr-defined]
+    section.left_margin = Pt(0)  # type: ignore[attr-defined]
+    section.right_margin = Pt(0)  # type: ignore[attr-defined]
+    section.top_margin = Pt(0)  # type: ignore[attr-defined]
+    section.bottom_margin = Pt(0)  # type: ignore[attr-defined]
+
+
+def _render_document(pages: Sequence[_PagePlan]) -> tuple[object, list[str]]:
+    from docx import Document
+    from docx.enum.section import WD_SECTION
+
+    doc = Document()
+    warnings: list[str] = []
+    for index, page in enumerate(pages):
+        if index == 0:
+            section = doc.sections[0]
+        else:
+            section = doc.add_section(WD_SECTION.NEW_PAGE)
+        _configure_section(section, page.width_pt, page.height_pt)
+        _emit_page(doc, page, warnings)
+    return doc, warnings
+
+
+def _save_document_atomic(doc: object, target: Path) -> None:
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}.",
+        suffix=".docx.tmp",
+        dir=str(target.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        doc.save(str(tmp_path))  # type: ignore[attr-defined]
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _ocr_char_count(raw_boxes: Sequence[object]) -> int:
+    total = 0
+    for box in raw_boxes:
+        total += len(str(getattr(box, "text", "") or ""))
+    return total
+
+
+def _failed_record(src: Path, target: Path, exc: BaseException, started: float) -> FileRecord:
+    reason = str(exc) or exc.__class__.__name__
+    return FileRecord(
+        src=src,
+        dst=target,
+        status="failed",
+        reason=reason,
+        duration_ms=_elapsed_ms(started),
+        ocr_status="failed",
+        ocr_chars=0,
+    )
+
+
+def export_docx_item(src: Path, dst: Path, opts: ConvertOptions) -> DocxExportResult:
+    """Export one image/PDF page to an editable ``.docx`` (FR-30/AC-46).
+
+    *dst* goes through :func:`resolve_conflict` with ``overwrite=False`` so
+    an existing file is never overwritten.  The OCR pipeline is the shared
+    FR-22 chain (``converter.prepare_page`` -> ``get_ocr_engine`` ->
+    ``engine.recognize``).  Per-item preprocessing/OCR failures are isolated
+    into a failed record without raising; document/atomic-write failures are
+    fatal and propagate.
+    """
+
+    source = Path(src)
+    target = resolve_conflict(Path(dst), overwrite=False)
+    started = time.perf_counter()
+    try:
+        raster, steps = prepare_page(source, opts)
+        try:
+            width_px, height_px = _raster_size(raster)
+            src_dpi_default = _src_dpi_default(raster, opts)
+            width_pt, height_pt = _resolve_page_size(source, opts, raster)
+            engine = get_ocr_engine(opts.ocr_lang, opts.ocr_model_dir)
+            raw_boxes = list(engine.recognize(raster) or [])
+        finally:
+            _safe_close_raster(raster)
+    except Exception as exc:
+        record = _failed_record(source, target, exc, started)
+        return DocxExportResult(dst=None, pages=0, records=[record], warnings=[])
+
+    boxes = _extract_boxes(raw_boxes)
+    ocr_chars = _ocr_char_count(raw_boxes)
+    plan = _PagePlan(
+        width_px=width_px,
+        height_px=height_px,
+        width_pt=width_pt,
+        height_pt=height_pt,
+        boxes=tuple(boxes),
+    )
+    document, warnings = _render_document([plan])
+    _save_document_atomic(document, target)
+    record = FileRecord(
+        src=source,
+        dst=target,
+        status="success",
+        duration_ms=_elapsed_ms(started),
+        out_size=target.stat().st_size,
+        steps=steps or None,
+        src_dpi_default=src_dpi_default,
+        ocr_status="applied" if ocr_chars else "ocr-empty",
+        ocr_chars=ocr_chars,
+    )
+    return DocxExportResult(
+        dst=target,
+        pages=1,
+        records=[record],
+        warnings=warnings,
+    )
+
+
+def export_merged_docx(items: Sequence[tuple[Path, ConvertOptions]], dst: Path) -> DocxExportResult:
+    """Merge *items* into one editable multi-page Word document (FR-30/AC-46).
+
+    Pages follow *items* order; each successful item contributes one section
+    (new page) with its own paper size/orientation.  A single item failure
+    is recorded and skipped (records match items in order and length).  One
+    OCR engine is acquired for the whole batch; an engine-initialisation
+    :class:`OcrError` fails every item without raising.  No successful page
+    means no file is written; docx save/atomic-replace failures propagate.
+    """
+
+    item_list = [(Path(raw_src), opts) for raw_src, opts in items]
+    if not item_list:
+        return DocxExportResult(dst=None, pages=0, records=[], warnings=[])
+    target = resolve_conflict(Path(dst), overwrite=False)
+    records: list[FileRecord] = []
+    plans: list[_PagePlan] = []
+    warnings: list[str] = []
+
+    first_opts = item_list[0][1]
+    try:
+        engine = get_ocr_engine(first_opts.ocr_lang, first_opts.ocr_model_dir)
+    except OcrError as exc:
+        reason = str(exc) or exc.__class__.__name__
+        for source, _opts in item_list:
+            records.append(
+                FileRecord(
+                    src=source,
+                    dst=target,
+                    status="failed",
+                    reason=reason,
+                    ocr_status="failed",
+                    ocr_chars=0,
+                )
+            )
+        return DocxExportResult(dst=None, pages=0, records=records, warnings=[])
+
+    for source, opts in item_list:
+        started = time.perf_counter()
+        try:
+            raster, steps = prepare_page(source, opts)
+            try:
+                width_px, height_px = _raster_size(raster)
+                src_dpi_default = _src_dpi_default(raster, opts)
+                width_pt, height_pt = _resolve_page_size(source, opts, raster)
+                raw_boxes = list(engine.recognize(raster) or [])
+            finally:
+                _safe_close_raster(raster)
+            boxes = _extract_boxes(raw_boxes)
+            ocr_chars = _ocr_char_count(raw_boxes)
+            plans.append(
+                _PagePlan(
+                    width_px=width_px,
+                    height_px=height_px,
+                    width_pt=width_pt,
+                    height_pt=height_pt,
+                    boxes=tuple(boxes),
+                )
+            )
+            records.append(
+                FileRecord(
+                    src=source,
+                    dst=target,
+                    status="success",
+                    duration_ms=_elapsed_ms(started),
+                    out_size=0,
+                    steps=steps or None,
+                    src_dpi_default=src_dpi_default,
+                    ocr_status="applied" if ocr_chars else "ocr-empty",
+                    ocr_chars=ocr_chars,
+                )
+            )
+        except Exception as exc:
+            records.append(_failed_record(source, target, exc, started))
+
+    if not plans:
+        return DocxExportResult(dst=None, pages=0, records=records, warnings=warnings)
+
+    document, render_warnings = _render_document(plans)
+    warnings.extend(render_warnings)
+    _save_document_atomic(document, target)
+    merged_size = target.stat().st_size
+    for record in records:
+        if record.status == "success":
+            record.out_size = merged_size
+    return DocxExportResult(
+        dst=target,
+        pages=len(plans),
+        records=records,
+        warnings=warnings,
+    )

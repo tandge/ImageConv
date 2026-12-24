@@ -22,6 +22,8 @@ from __future__ import annotations
 import ast
 import io
 import re
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,7 +32,7 @@ from PIL import Image, ImageDraw
 from PySide6.QtGui import QImage
 
 from imgconv.cli.main import main as cli_main
-from imgconv.core import batch, converter, guiops, scanops
+from imgconv.core import batch, converter, docxops, guiops, scanops
 from imgconv.core.ocrops import TextBox
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha, normalize_color_mode
 from imgconv.gui import workers
@@ -51,8 +53,10 @@ _GUI_DIR = _ROOT / "src" / "imgconv" / "gui"
 #: OCR or PDF writing instead of calling core public interfaces (NFR-12).
 _FORBIDDEN_GUI_ROOTS = {
     "cv2",
+    "docx",
     "fitz",
     "img2pdf",
+    "lxml",
     "numpy",
     "onnxruntime",
     "pikepdf",
@@ -67,6 +71,7 @@ _ALLOWED_CORE_MODULES = {
     "imgconv.core",
     "imgconv.core.batch",
     "imgconv.core.converter",
+    "imgconv.core.docxops",
     "imgconv.core.guiops",
     "imgconv.core.preprocess",
 }
@@ -79,6 +84,9 @@ _ALLOWED_PIL_FILES = {"workers.py", "thumbnails.py"}
 _FORBIDDEN_GUI_DEFINITIONS = {
     "add_invisible_text_layer",
     "apply_scan_pipeline",
+    "detect_tables",
+    "export_docx_item",
+    "export_merged_docx",
     "get_ocr_engine",
     "merge_pdf",
     "merge_pdf_pages",
@@ -259,6 +267,7 @@ def _patch_ocr_engines(monkeypatch) -> list[tuple[str, object]]:
     monkeypatch.setattr(converter, "get_ocr_engine", factory)
     monkeypatch.setattr(guiops, "get_ocr_engine", factory)
     monkeypatch.setattr(batch, "get_ocr_engine", factory)
+    monkeypatch.setattr(docxops, "get_ocr_engine", factory)
     return calls
 
 
@@ -506,7 +515,7 @@ def test_gui_modules_use_only_public_core_interfaces_and_no_reimplementation():
                     offenders.append(f"{relative}: from {module} import ...")
                 elif module == "imgconv.core":
                     for alias in node.names:
-                        if alias.name not in {"batch", "converter", "guiops"}:
+                        if alias.name not in {"batch", "converter", "docxops", "guiops"}:
                             offenders.append(f"{relative}: from imgconv.core import {alias.name}")
                 elif module.startswith("imgconv.core") and module not in _ALLOWED_CORE_MODULES:
                     offenders.append(f"{relative}: from {module} import ...")
@@ -1008,3 +1017,196 @@ def test_gui_ocr_merged_pdf_matches_core_and_cli_pixels_and_text_layer(
     for gui_page, core_page, cli_page in zip(gui_pages, core_pages, cli_pages):
         assert gui_page.tobytes() == core_page.tobytes() == cli_page.tobytes()
     assert gui_pages[0].tobytes() != gui_pages[1].tobytes()
+
+
+# --- editable Word export equivalence (T-GUI-15; FR-30/AC-46) ---------------
+
+
+def _docx_snapshot(path: Path) -> tuple[object, ...]:
+    """Read back a .docx through the package XML and python-docx."""
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() is None
+        names = set(archive.namelist())
+        assert "[Content_Types].xml" in names
+        assert "word/document.xml" in names
+        assert not any(name.startswith("word/media/") for name in names)
+        document_xml = archive.read("word/document.xml")
+
+    from docx import Document
+
+    document = Document(str(path))
+    paragraphs = tuple(
+        (
+            paragraph.text,
+            (
+                None
+                if paragraph.paragraph_format.left_indent is None
+                else round(paragraph.paragraph_format.left_indent.pt, 3)
+            ),
+            (
+                None
+                if paragraph.paragraph_format.space_before is None
+                else round(paragraph.paragraph_format.space_before.pt, 3)
+            ),
+        )
+        for paragraph in document.paragraphs
+    )
+    tables = tuple(
+        tuple(tuple(cell.text for cell in row.cells) for row in table.rows)
+        for table in document.tables
+    )
+    sections = tuple(
+        (
+            round(section.page_width.pt, 2),
+            round(section.page_height.pt, 2),
+            section.orientation,
+        )
+        for section in document.sections
+    )
+    return document_xml, paragraphs, tables, sections
+
+
+def test_gui_sources_never_build_ooxml_or_word_layout():
+    markers = (
+        "add_table(",
+        "<w:tbl",
+        "w:drawing",
+        "w:pict",
+        "word/document.xml",
+        "word/media/",
+        "new Document(",
+    )
+    offenders: list[str] = []
+    for path in sorted(_GUI_DIR.glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for marker in markers:
+            if marker in text:
+                offenders.append(f"{path.relative_to(_ROOT).as_posix()}: {marker}")
+    assert offenders == []
+
+
+def test_gui_word_single_export_matches_core_and_spies_docxops_and_ocr(
+    qtbot, tmp_path, make_window, monkeypatch
+):
+    src = _write_document(tmp_path / "sources", "page.png")
+    out = tmp_path / "gui_out"
+    models = tmp_path / "explicit_models"
+    params = ProcessParams(orient="90", grayscale=True)
+    provider = FakeDialogProvider(output_directory=out, model_directory=models)
+    window = make_window(provider)
+    window.actions["menu.ocr.model_dir"].trigger()
+    _select_ocr_langs(window, "en")
+    window.image_model.append_items(
+        [_item("uid-page", src, params=params, status=ItemStatus.PROCESSED, state_rev=1)]
+    )
+    qtbot.waitUntil(lambda: window.image_model.rowCount() == 1, timeout=3000)
+    _wait_thumbnails_idle(qtbot, window)
+
+    factory_calls = _patch_ocr_engines(monkeypatch)
+    expected_opts = replace(opts_from_params(params), ocr_lang="en", ocr_model_dir=models)
+    export_calls: list[tuple[Path, Path, converter.ConvertOptions]] = []
+    original_export = docxops.export_docx_item
+
+    def spy_export(src_path, dst, opts):
+        export_calls.append((Path(src_path), Path(dst), opts))
+        return original_export(src_path, dst, opts)
+
+    prepare_calls: list[tuple[Path, converter.ConvertOptions]] = []
+    original_prepare = converter.prepare_page
+
+    def spy_prepare(path, opts):
+        prepare_calls.append((Path(path), opts))
+        return original_prepare(path, opts)
+
+    monkeypatch.setattr(docxops, "export_docx_item", spy_export)
+    monkeypatch.setattr(converter, "prepare_page", spy_prepare)
+
+    window.actions["menu.ocr.word_single"].trigger()
+    _wait_export_done(qtbot, window)
+
+    gui_docx = out / "page.docx"
+    assert export_calls == [(src, gui_docx, expected_opts)]
+    assert prepare_calls == [(src, expected_opts)]
+    assert factory_calls == [("en", models)]
+    assert gui_docx.is_file()
+
+    core_docx = tmp_path / "core_out" / "page.docx"
+    core_docx.parent.mkdir(parents=True, exist_ok=True)
+    result = original_export(src, core_docx, expected_opts)
+    assert result.dst == core_docx and result.pages == 1
+    assert factory_calls == [("en", models), ("en", models)]
+
+    gui_snapshot = _docx_snapshot(gui_docx)
+    core_snapshot = _docx_snapshot(core_docx)
+    assert gui_snapshot == core_snapshot
+    xml_names = [node.tag.rsplit("}", 1)[-1] for node in ET.fromstring(gui_snapshot[0]).iter()]
+    assert "drawing" not in xml_names and "pict" not in xml_names
+
+
+def test_gui_word_merged_export_matches_core_and_spies_docxops_order(
+    qtbot, tmp_path, make_window, monkeypatch
+):
+    sources = tmp_path / "sources"
+    src_a = _write_document(sources, "a.png", size=(220, 180), accent=(190, 50, 40))
+    src_b = _write_document(sources, "b.png", size=(240, 200), accent=(40, 90, 190))
+    params_b = ProcessParams(orient="90", brightness=15)
+    out = tmp_path / "gui_out"
+    models = tmp_path / "explicit_models"
+    provider = FakeDialogProvider(output_directory=out, model_directory=models)
+    window = make_window(provider)
+    window.actions["menu.ocr.model_dir"].trigger()
+    _select_ocr_langs(window, "en")
+    window.image_model.append_items(
+        [
+            _item("uid-a", src_a, status=ItemStatus.PROCESSED, state_rev=1),
+            _item(
+                "uid-b",
+                src_b,
+                params=params_b,
+                status=ItemStatus.PROCESSED,
+                state_rev=1,
+            ),
+        ]
+    )
+    qtbot.waitUntil(lambda: window.image_model.rowCount() == 2, timeout=3000)
+    _wait_thumbnails_idle(qtbot, window)
+
+    factory_calls = _patch_ocr_engines(monkeypatch)
+    expected_a = replace(opts_from_params(None), ocr_lang="en", ocr_model_dir=models)
+    expected_b = replace(opts_from_params(params_b), ocr_lang="en", ocr_model_dir=models)
+    merge_calls: list[tuple[list[tuple[Path, converter.ConvertOptions]], Path]] = []
+    original_merge = docxops.export_merged_docx
+
+    def spy_merge(items, dst):
+        merge_calls.append(([(Path(src), opts) for src, opts in items], Path(dst)))
+        return original_merge(items, dst)
+
+    prepare_calls: list[tuple[Path, converter.ConvertOptions]] = []
+    original_prepare = converter.prepare_page
+
+    def spy_prepare(path, opts):
+        prepare_calls.append((Path(path), opts))
+        return original_prepare(path, opts)
+
+    monkeypatch.setattr(docxops, "export_merged_docx", spy_merge)
+    monkeypatch.setattr(converter, "prepare_page", spy_prepare)
+
+    window.actions["menu.ocr.word_merge"].trigger()
+    _wait_export_done(qtbot, window)
+
+    gui_docx = out / "合并文档.docx"
+    assert merge_calls == [([(src_a, expected_a), (src_b, expected_b)], gui_docx)]
+    assert prepare_calls == [(src_a, expected_a), (src_b, expected_b)]
+    assert factory_calls == [("en", models)]
+    assert gui_docx.is_file()
+
+    core_docx = tmp_path / "core_out" / "merged.docx"
+    core_docx.parent.mkdir(parents=True, exist_ok=True)
+    result = original_merge([(src_a, expected_a), (src_b, expected_b)], core_docx)
+    assert result.dst == core_docx and result.pages == 2
+    assert factory_calls == [("en", models), ("en", models)]
+
+    gui_snapshot = _docx_snapshot(gui_docx)
+    core_snapshot = _docx_snapshot(core_docx)
+    assert gui_snapshot == core_snapshot
+    assert len(gui_snapshot[3]) == 2
