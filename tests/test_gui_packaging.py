@@ -709,6 +709,11 @@ def test_release_publish_attaches_cli_and_gui_zips_with_single_create():
         "dist/imgconv-gui-*.zip",
     ):
         assert glob in publish_block, glob
+    # dist/imgconv-*.zip also matches imgconv-gui-*.zip; the asset list must be
+    # deduplicated (v1.4.0 publish hit HTTP 422 "ReleaseAsset.name already exists").
+    assert "assets=$(printf '%s\\n'" in publish_block
+    assert "sort -u" in publish_block
+    assert "$flags $assets" in publish_block
 
 
 def test_ci_workflow_provides_qt_offscreen_runtime_libs_for_linux():

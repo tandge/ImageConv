@@ -184,5 +184,8 @@ jobs:
           case "$tag" in
             *-rc*|*-alpha*|*-beta*) flags="--prerelease" ;;
           esac
-          gh release create "$tag" --title "$tag" --generate-notes $flags \
-            dist/*.whl dist/*.tar.gz dist/imgconv-*.zip dist/imgconv-gui-*.zip
+          # dist/imgconv-*.zip also matches imgconv-gui-*.zip; dedupe so
+          # gh does not upload the GUI zips twice (HTTP 422 asset exists).
+          assets=$(printf '%s\n' dist/*.whl dist/*.tar.gz \
+            dist/imgconv-*.zip dist/imgconv-gui-*.zip | sort -u)
+          gh release create "$tag" --title "$tag" --generate-notes $flags $assets
