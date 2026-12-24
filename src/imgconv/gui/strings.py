@@ -50,6 +50,9 @@ STRINGS: dict[str, str] = {
     # double-layer OCR PDF menu
     "menu.ocr.merge": "合并为单个 PDF…",
     "menu.ocr.single": "每张图片单独 PDF…",
+    "menu.ocr.word": "导出为可编辑 Word…",
+    "menu.ocr.word_merge": "合并为单个 Word 文档…",
+    "menu.ocr.word_single": "每张图片单独 Word…",
     "menu.ocr.lang.ch": "OCR 语种:中文(ch)",
     "menu.ocr.lang.en": "OCR 语种:English(en)",
     "menu.ocr.model_dir": "指定模型目录…",
@@ -138,6 +141,9 @@ STRINGS: dict[str, str] = {
     "export.pdf_merge_done": "导出完成:合并为 {path},共 {pages} 页",
     "export.ocr_single_done": "双层 PDF 导出完成:成功 {success} 张,失败 {failed} 张 → {output_dir}",
     "export.ocr_merge_done": "双层 PDF 导出完成:合并为 {path},共 {pages} 页",
+    "export.word_single_done": "Word 导出完成:成功 {success} 张,失败 {failed} 张 → {output_dir}",
+    "export.word_merge_done": "Word 导出完成:合并为 {path},共 {pages} 页",
+    "word.table_fallback": "表格识别失败,已降级为普通文本段落",
     "export.failed_line": "失败:{name}:{reason}",
     "export.failed_global": "导出失败:{reason}",
     # restore / remove / clear

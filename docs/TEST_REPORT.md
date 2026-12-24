@@ -204,3 +204,23 @@ GUI 100 缩略图(主线程事件耗时;`tests/test_gui_zoom.py::test_hundred_it
 ---
 
 本报告随 T-GUI-11(PR)提交;提交后由 `v1.4.0` tag 触发 Release,QA/发布后补录 Release 链接与三平台运行证据。
+
+## 11. T-GUI-15 补充记录:可编辑 Word 导出与 Word/WPS 兼容性(FR-30/AC-46)
+| 项目 | 内容 |
+| --- | --- |
+| 日期 | 2026-12-24 |
+| 分支/任务 | `feat/T-GUI-15-word-export` / T-GUI-15(Issue #78) |
+| 环境 | Windows 11;Python 3.11.18(conda env py311);python-docx 1.2.0;lxml 6.2.1;Microsoft Office 16(`WINWORD.EXE`);本机未安装 WPS Office |
+
+**自动化结构门禁(已通过)**
+- `tests/test_docxops.py` 25 passed、`tests/test_gui_word_export.py` 14 passed;`tests/test_gui_equivalence.py` 新增 Word 单张/合并等价与 GUI 无 OOXML 重写守卫;`tests/test_gui_isolation.py` 断言 CLI/core 不加载 `docx`/`lxml`(含 `--version` 与 PNG→JPG 转换子进程)。
+- 产物以 `python-docx` 回读 + `zipfile`/`ElementTree` 校验:zip 完整(`testzip() is None`)、含 `[Content_Types].xml` 与 `word/document.xml`、无 `word/media/*`、`document.xml` 无 `w:drawing`/`w:pict`;文字为可编辑段落且中英文混排不丢失,表格为原生 `table` 对象(行/列/单元格文本可回读),表格降级时产出普通段落并记录 `word.table_fallback` warning;纸张 A4/横向/PDF 页尺寸映射与空 `ocr-empty` 文档均通过断言;合并文档节数=成功页数且页序=items 顺序。
+
+**Microsoft Word 兼容性验证(实际打开)**
+- 用真实导出样例(含中英文文本与 2×2 原生表格)经 PowerShell COM 以只读方式在 Microsoft Word Office 16 打开:
+  - `sample.docx`:打开成功,回读 `paragraphs=8, tables=1, rows=2, cols=2, sections=1`;
+  - `merged.docx`(2 页合并):打开成功,回读 `paragraphs=17, tables=2, rows=2, cols=2, sections=2`。
+- 记录口径:COM 只读打开未抛异常且结构与自动化回读一致;COM 自动化设置了 `DisplayAlerts=0`,无法等价于人工观察修复提示框,最终视觉确认仍建议 QA 在桌面 Word 中人工复核。
+
+**WPS 兼容性验证状态**
+- 当前验证机未找到 WPS 可执行文件(仅存在 `AppData/Local/Kingsoft/{kaccclear,kvip}`,无 `wps.exe`),因此 WPS 真实打开与"无损坏/修复警告"尚未在本机人工验证,记为待 QA 在装有 WPS 的环境补验;产物结构门禁(合法 OOXML/zip、无图片嵌入、原生表格/段落)已由上述自动化前后校验覆盖。
