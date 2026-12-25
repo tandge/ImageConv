@@ -416,6 +416,9 @@ def test_cli_help_and_unknown_phone_option_are_unchanged(tmp_path: Path):
 
 
 def test_cli_convert_never_runs_phone_pipeline_even_with_scan_flags(tmp_path: Path):
+    # ``--orient auto`` is kept in the flag set but the OCR engine is stubbed
+    # offline: without it the CLI would download the PP-OCRv4 models into the
+    # user cache as a side effect, changing what later real-model tests see.
     src = tmp_path / "doc.png"
     Image.new("RGB", (64, 48), (220, 220, 220)).save(src, format="PNG")
     out_dir = tmp_path / "out"
@@ -423,7 +426,11 @@ def test_cli_convert_never_runs_phone_pipeline_even_with_scan_flags(tmp_path: Pa
     code = (
         "import pathlib, sys\n"
         "from imgconv.cli.main import main\n"
-        "from imgconv.core import converter, phoneops\n"
+        "from imgconv.core import converter, phoneops, scanops\n"
+        "class _NoTextEngine:\n"
+        "    def detect_orientation(self, _img):\n"
+        "        return None\n"
+        "scanops.get_ocr_engine = lambda *a, **k: _NoTextEngine()\n"
         "calls = []\n"
         "original = phoneops.apply_phone_pipeline\n"
         "def spy(img):\n"
