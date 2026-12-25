@@ -108,7 +108,8 @@ def test_gui_command_flags_on_windows(tmp_path, monkeypatch):
         assert flag in cmd, flag
     assert "--onefile" not in cmd
     assert "--macos-app-icon=resources/icns/icon.icns" not in cmd
-    assert not any(flag.startswith("--user-plugin=") for flag in cmd)
+    assert f"--user-plugin={build_notika.WINDOWS_USER_PLUGIN}" in cmd
+    assert f"--user-plugin={build_notika.MACOS_USER_PLUGIN}" not in cmd
     assert cmd[-1] == str(build_notika.GUI_ENTRY_POINT)
     assert _is_gui_command([cmd[-1]])
 
@@ -118,6 +119,7 @@ def test_gui_command_darwin_icon_plugin_and_linux_defaults(tmp_path, monkeypatch
     mac_cmd = build_notika.build_gui_nuitka_command(tmp_path, 2, "clang")
     assert "--macos-app-icon=resources/icns/icon.icns" in mac_cmd
     assert f"--user-plugin={build_notika.MACOS_USER_PLUGIN}" in mac_cmd
+    assert f"--user-plugin={build_notika.WINDOWS_USER_PLUGIN}" not in mac_cmd
     assert not any(flag.startswith("--windows-icon-from-ico=") for flag in mac_cmd)
     assert not any(flag.startswith("--msvc=") for flag in mac_cmd)
     assert "--force-dll-dependency-cache-update" not in mac_cmd

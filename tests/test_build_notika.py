@@ -12,6 +12,7 @@ import re
 import struct
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -249,6 +250,18 @@ def test_nuitka_command_adds_macos_user_plugin_only_on_darwin(tmp_path, monkeypa
     assert not any(flag.startswith("--user-plugin=") for flag in cmd)
 
 
+def test_nuitka_command_adds_windows_user_plugin_only_on_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_notika.sys, "platform", "win32")
+    cmd = build_notika.build_nuitka_command(tmp_path, 4, "msvc")
+    assert f"--user-plugin={build_notika.WINDOWS_USER_PLUGIN}" in cmd
+    assert f"--user-plugin={build_notika.MACOS_USER_PLUGIN}" not in cmd
+    assert build_notika.WINDOWS_USER_PLUGIN.is_file()
+
+    monkeypatch.setattr(build_notika.sys, "platform", "linux")
+    cmd = build_notika.build_nuitka_command(tmp_path, 4, "gcc")
+    assert f"--user-plugin={build_notika.WINDOWS_USER_PLUGIN}" not in cmd
+
+
 def test_macos_user_plugin_allows_cairo_outside_dependencies(monkeypatch):
     spec = importlib.util.spec_from_file_location(
         "nuitka_macos_plugin", build_notika.MACOS_USER_PLUGIN
@@ -314,6 +327,139 @@ def test_macos_user_plugin_patches_registered_dll_files_class(monkeypatch):
     assert (
         registered_class.decideAllowOutsideDependencies(object(), FakeName("cairo._cairo")) is True
     )
+
+
+def _load_windows_user_plugin():
+    spec = importlib.util.spec_from_file_location(
+        "nuitka_windows_plugin", build_notika.WINDOWS_USER_PLUGIN
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakePostProcessingLogger:
+    def __init__(self):
+        self.warnings = []
+        self.exits = []
+
+    def warning(self, message):
+        self.warnings.append(message)
+
+    def sysexit(self, message):
+        self.exits.append(message)
+        raise SystemExit(message)
+
+
+def test_windows_user_plugin_patches_bound_add_resource_references(monkeypatch):
+    module = _load_windows_user_plugin()
+    assert module.ImgconvWindowsResourcePlugin.plugin_name == "imgconv-windows-resource-retry"
+
+    from nuitka.utils import WindowsResources
+
+    original = WindowsResources.addResourceToFile
+    bound_modules = [
+        mod
+        for mod in list(sys.modules.values())
+        if mod is not None and getattr(mod, "addResourceToFile", None) is original
+    ]
+    for mod in bound_modules:
+        monkeypatch.setattr(mod, "addResourceToFile", original)
+    fake_module = types.ModuleType("fake_postprocessing")
+    fake_module.addResourceToFile = original
+    monkeypatch.setitem(sys.modules, "fake_postprocessing", fake_module)
+    monkeypatch.setattr(WindowsResources, "addResourceToFile", original)
+
+    module.patch_add_resource_to_file()
+    module.patch_add_resource_to_file()  # idempotent
+    assert WindowsResources.addResourceToFile is module.add_resource_to_file
+    assert fake_module.addResourceToFile is module.add_resource_to_file
+    for mod in bound_modules:
+        assert mod.addResourceToFile is module.add_resource_to_file
+
+
+def test_windows_plugin_retries_resource_update_until_success(monkeypatch):
+    module = _load_windows_user_plugin()
+    from nuitka.utils import WindowsResources
+
+    calls = {"open": 0, "update": 0, "close": 0, "discard": 0}
+
+    def fake_open(filename):
+        calls["open"] += 1
+        if calls["open"] < 3:
+            raise OSError(22, "device not ready")
+        return "handle"
+
+    def fake_update(handle, kind, name, lang_id, data):
+        calls["update"] += 1
+        assert (handle, kind, name, lang_id, data) == ("handle", 24, 1, 0, b"manifest")
+
+    def fake_close(handle):
+        calls["close"] += 1
+
+    def fake_discard(handle):
+        calls["discard"] += 1
+
+    monkeypatch.setattr(WindowsResources, "_openFileWindowsResources", fake_open)
+    monkeypatch.setattr(WindowsResources, "_updateWindowsResource", fake_update)
+    monkeypatch.setattr(WindowsResources, "_closeFileWindowsResources", fake_close)
+    monkeypatch.setattr(module, "_discard_update_resource", fake_discard)
+
+    logger = _FakePostProcessingLogger()
+    module.add_resource_to_file(
+        "imgconv-gui.exe", b"manifest", 24, 0, 1, logger, attempts=4, delay=0
+    )
+    assert calls == {"open": 3, "update": 1, "close": 1, "discard": 0}
+    assert logger.exits == []
+    assert any("attempt 2/4" in warning and "errno 22" in warning for warning in logger.warnings)
+    assert any("Succeeded" in warning and "attempt 3" in warning for warning in logger.warnings)
+
+
+def test_windows_plugin_retries_update_errors_and_sysexits(monkeypatch):
+    module = _load_windows_user_plugin()
+    from nuitka.utils import WindowsResources
+
+    calls = {"open": 0, "update": 0, "discard": 0}
+
+    def fake_open(filename):
+        calls["open"] += 1
+        return "handle"
+
+    def fail_update(handle, kind, name, lang_id, data):
+        calls["update"] += 1
+        raise OSError(5, "access denied")
+
+    def fake_discard(handle):
+        calls["discard"] += 1
+
+    monkeypatch.setattr(WindowsResources, "_openFileWindowsResources", fake_open)
+    monkeypatch.setattr(WindowsResources, "_updateWindowsResource", fail_update)
+    monkeypatch.setattr(
+        WindowsResources,
+        "_closeFileWindowsResources",
+        lambda handle: pytest.fail("failed update must not be committed"),
+    )
+    monkeypatch.setattr(module, "_discard_update_resource", fake_discard)
+
+    logger = _FakePostProcessingLogger()
+    with pytest.raises(SystemExit):
+        module.add_resource_to_file("x.exe", b"data", 3, 0, 1, logger, attempts=2, delay=0)
+    assert calls == {"open": 2, "update": 2, "discard": 2}
+    assert logger.exits == ["Failed to add resources to file 'x.exe', the result is unusable."]
+    assert any("attempt 2/2" in warning for warning in logger.warnings)
+
+
+def test_windows_user_plugin_retry_budget_is_configurable(monkeypatch):
+    module = _load_windows_user_plugin()
+    monkeypatch.delenv(module.RETRIES_ENV, raising=False)
+    monkeypatch.delenv(module.DELAY_ENV, raising=False)
+    assert module._configured_attempts(None) == 60
+    assert module._configured_delay(None) == 1.0
+    monkeypatch.setenv(module.RETRIES_ENV, "7")
+    monkeypatch.setenv(module.DELAY_ENV, "0.25")
+    assert module._configured_attempts(None) == 7
+    assert module._configured_delay(None) == 0.25
 
 
 def _fake_macho_dylib(dylib_id: str) -> bytes:

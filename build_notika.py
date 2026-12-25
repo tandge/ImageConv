@@ -16,6 +16,9 @@ r"""ImageConv Nuitka onedir 构建与冒烟脚本(T-030, FR-18, ADR-24, AC-33/34
 - macOS 兼容: 构建前为 onnxruntime 版本化 dylib 补建 @rpath 自身别名,
   并通过 ``--user-plugin`` 启用 nuitka_macos_plugin.py, 允许 Nuitka 收集
   pycairo 链接的 Homebrew dylib(规避 Nuitka 2.8.x macOS 依赖扫描缺陷);
+- Windows 兼容: 通过 ``--user-plugin`` 启用 nuitka_windows_plugin.py, 加长
+  PE 资源写入重试预算(规避 Windows 11 Defender/杀软扫描新链接 exe 时
+  ``BeginUpdateResource`` 报 WinError 110/errno 22 导致 post-processing 中止);
 - ``--smoke`` 将产物拷贝至无 Python/venv 的干净目录, 实测 ``--version`` /
   ``--help`` / PNG→JPG / ``-f pdf --ocr --ocr-model-dir`` 双层 PDF。
 
@@ -61,6 +64,7 @@ SRC_DIR = REPO_ROOT / "src"
 ENTRY_POINT = SRC_DIR / "imgconv" / "cli" / "main.py"
 GUI_ENTRY_POINT = SRC_DIR / "imgconv" / "gui" / "app.py"
 MACOS_USER_PLUGIN = REPO_ROOT / "nuitka_macos_plugin.py"
+WINDOWS_USER_PLUGIN = REPO_ROOT / "nuitka_windows_plugin.py"
 APP_NAME = "imgconv"
 GUI_APP_NAME = "imgconv-gui"
 MODEL_SUFFIXES = (".onnx", ".pdmodel", ".pdiparams")
@@ -92,6 +96,7 @@ __all__ = [
     "GUI_ICON_SIZES",
     "GUI_ZIP_LIMIT_MB",
     "MACOS_USER_PLUGIN",
+    "WINDOWS_USER_PLUGIN",
     "QT_CONF_CONTENT",
     "QT_CONF_FILENAME",
     "REPO_ROOT",
@@ -290,6 +295,9 @@ def build_nuitka_command(
         # 避免陈旧的 depends.exe 缓存漏拷 conda Library/bin 下的 ffi.dll 等依赖,
         # 缺失会导致运行时 import ctypes/numpy 触发 0xC0000409 快速失败。
         cmd.append("--force-dll-dependency-cache-update")
+        # Windows 11 Defender/杀软扫描新链接 exe 时资源写入会报 WinError 110,
+        # 加长 Nuitka 资源写入重试预算(详见插件文件说明)。
+        cmd.append(f"--user-plugin={WINDOWS_USER_PLUGIN}")
     if sys.platform == "darwin":
         # pycairo 的 sdist 在 macOS runner 上链接 Homebrew libcairo;
         # 允许 Nuitka 收集 Python 目录之外的 dylib(详见插件文件说明)。
@@ -343,6 +351,8 @@ def build_gui_nuitka_command(
             cmd.append(f"--msvc={version}")
     if sys.platform == "win32":
         cmd.append("--force-dll-dependency-cache-update")
+        # 规避 Windows 11 Defender/杀软锁定新链接 exe 导致资源写入失败。
+        cmd.append(f"--user-plugin={WINDOWS_USER_PLUGIN}")
     if sys.platform == "darwin":
         cmd.append(f"--user-plugin={MACOS_USER_PLUGIN}")
     cmd.append(str(entry_point))
