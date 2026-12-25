@@ -624,15 +624,115 @@ def _shift_boxes_x(boxes: Sequence[_BoxLayout], delta: float) -> list[_BoxLayout
     ]
 
 
+def _text_width_units(text: str) -> float:
+    units = 0.0
+    for char in text:
+        if char.isspace():
+            units += 0.3
+        elif _is_wide_char(char):
+            units += 1.0
+        else:
+            units += 0.55
+    return units
+
+
+def _column_font_size(row: _Row, page: _PagePlan, column_width_pt: float) -> float:
+    size = _font_size_for_row(row, page)
+    units = _text_width_units(_join_row_text(row))
+    if units > 0 and column_width_pt > 0:
+        fit = column_width_pt * 0.98 / units
+        size = min(size, max(_FONT_MIN_PT, fit))
+    return min(_FONT_MAX_PT, max(_FONT_MIN_PT, size))
+
+
+def _configure_section_columns(
+    doc: object, columns: Sequence[Sequence[_BoxLayout]], page: _PagePlan
+) -> float:
+    """Configure the current section with matching Word columns.
+
+    Returns the usable width of one column in points so row fonts can be
+    capped to avoid re-wrapping OCR lines inside the narrower Word column.
+    """
+
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    count = len(columns)
+    left_px = min(box.x0 for column in columns for box in column)
+    right_px = max(box.x1 for column in columns for box in column)
+    left_margin = max(0.0, _x_to_pt(page, left_px))
+    right_margin = max(0.0, page.width_pt - _x_to_pt(page, right_px))
+    gaps = [
+        min(box.x0 for box in right) - max(box.x1 for box in left)
+        for left, right in zip(columns, columns[1:])
+    ]
+    gutter = max(0.0, _x_to_pt(page, _median(gaps))) if gaps else 0.0
+    available = page.width_pt - left_margin - right_margin - gutter * (count - 1)
+    if available < max(18.0 * count, 0.25 * page.width_pt):
+        left_margin = 0.0
+        right_margin = 0.0
+        gutter = 0.0
+        available = page.width_pt
+    section = doc.sections[-1]  # type: ignore[attr-defined]
+    section.left_margin = Pt(left_margin)
+    section.right_margin = Pt(right_margin)
+    sect_pr = section._sectPr  # type: ignore[attr-defined]
+    cols = sect_pr.find(qn("w:cols"))
+    if cols is None:
+        cols = sect_pr.makeelement(qn("w:cols"), {})
+        sect_pr.append(cols)
+    for child in list(cols):
+        cols.remove(child)
+    cols.set(qn("w:num"), str(count))
+    cols.set(qn("w:space"), str(int(round(gutter * 20.0))))
+    cols.set(qn("w:equalWidth"), "1")
+    return available / count
+
+
+def _emit_column_row(
+    doc: object,
+    row: _Row,
+    page: _PagePlan,
+    prev_bottom_pt: float,
+    column_width_pt: float,
+) -> float:
+    from docx.shared import Pt
+
+    paragraph = doc.add_paragraph()  # type: ignore[attr-defined]
+    fmt = paragraph.paragraph_format
+    left_pt = max(0.0, _x_to_pt(page, row.min_x))
+    top_pt = max(0.0, _y_to_pt(page, row.min_y))
+    fmt.left_indent = Pt(left_pt)
+    fmt.space_before = Pt(max(0.0, top_pt - prev_bottom_pt))
+    fmt.space_after = Pt(0)
+    text = _join_row_text(row)
+    font_size = _column_font_size(row, page, column_width_pt)
+    if text:
+        run = paragraph.add_run(text)
+        _apply_run_font(run, font_size)
+    row_height_pt = _row_height_px(row) * page.height_pt / max(float(page.height_px), 1.0)
+    fmt.line_spacing = Pt(max(font_size, row_height_pt))
+    return max(prev_bottom_pt, _y_to_pt(page, row.max_y))
+
+
 def _emit_columns_as_paragraphs(
     doc: object, columns: Sequence[Sequence[_BoxLayout]], page: _PagePlan
 ) -> None:
-    """Emit each column top-to-bottom in left-to-right reading order."""
+    """Emit columns top-to-bottom as side-by-side Word text columns."""
 
-    for column in columns:
+    from docx.enum.text import WD_BREAK
+
+    column_width_pt = _configure_section_columns(doc, columns, page)
+    for index, column in enumerate(columns):
         left = min(box.x0 for box in column)
         rows = _cluster_rows(_shift_boxes_x(column, left))
-        _emit_rows_as_paragraphs(doc, rows, page, 0.0)
+        prev_bottom = 0.0
+        for row in rows:
+            prev_bottom = _emit_column_row(doc, row, page, prev_bottom, column_width_pt)
+        if index + 1 < len(columns):
+            paragraphs = doc.paragraphs  # type: ignore[attr-defined]
+            if paragraphs:
+                paragraphs[-1].add_run().add_break(WD_BREAK.COLUMN)
 
 
 def _rows_form_table(rows: Sequence[_Row], tol: float) -> bool:
@@ -1001,6 +1101,7 @@ def _src_dpi_default(raster: object, opts: ConvertOptions) -> int | None:
 
 def _configure_section(section: object, width_pt: float, height_pt: float) -> None:
     from docx.enum.section import WD_ORIENT
+    from docx.oxml.ns import qn
     from docx.shared import Pt
 
     section.orientation = (  # type: ignore[attr-defined]
@@ -1012,6 +1113,14 @@ def _configure_section(section: object, width_pt: float, height_pt: float) -> No
     section.right_margin = Pt(0)  # type: ignore[attr-defined]
     section.top_margin = Pt(0)  # type: ignore[attr-defined]
     section.bottom_margin = Pt(0)  # type: ignore[attr-defined]
+    sect_pr = section._sectPr  # type: ignore[attr-defined]
+    cols = sect_pr.find(qn("w:cols"))
+    if cols is not None:
+        for child in list(cols):
+            cols.remove(child)
+        cols.set(qn("w:num"), "1")
+        cols.set(qn("w:space"), "720")
+        cols.attrib.pop(qn("w:equalWidth"), None)
 
 
 def _render_document(pages: Sequence[_PagePlan]) -> tuple[object, list[str]]:

@@ -547,8 +547,14 @@ def test_two_column_text_is_emitted_in_reading_order_without_table_or_warning(
     assert result.records[0].status == "success"
     xml = _assert_clean_package(dst)
     assert b"<w:tbl>" not in xml
+    assert xml.count(b'w:type="column"') == 1
     document = _open_doc(dst)
     assert document.tables == []
+    from docx.oxml.ns import qn
+
+    cols = document.sections[0]._sectPr.find(qn("w:cols"))
+    assert cols is not None
+    assert cols.get(qn("w:num")) == "2"
     assert _nonempty_texts(document) == [
         "L1",
         "L2",
@@ -566,6 +572,37 @@ def test_two_column_text_is_emitted_in_reading_order_without_table_or_warning(
     assert all(
         paragraph.paragraph_format.left_indent.pt <= 5.0 for paragraph in document.paragraphs
     )
+
+
+def test_column_layout_does_not_leak_into_following_merged_page(tmp_path, monkeypatch):
+    src_columns = _png(tmp_path, "src/columns_page.png", (400, 300))
+    src_plain = _png(tmp_path, "src/plain_page.png", (420, 300))
+
+    def respond(img: Image.Image) -> list[TextBox]:
+        if img.width == 400:
+            return _two_column_boxes()
+        return [_box("Plain page", 20, 40, 200, 64)]
+
+    engine = FakeEngine(responder=respond)
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "columns_merged.docx")
+
+    result = docxops.export_merged_docx(
+        [(src_columns, ConvertOptions()), (src_plain, ConvertOptions())], dst
+    )
+
+    assert result.dst == dst
+    assert result.pages == 2
+    assert result.warnings == []
+    document = _open_doc(dst)
+    from docx.oxml.ns import qn
+
+    assert len(document.sections) == 2
+    first = document.sections[0]._sectPr.find(qn("w:cols"))
+    second = document.sections[1]._sectPr.find(qn("w:cols"))
+    assert first is not None and first.get(qn("w:num")) == "2"
+    assert second is not None and second.get(qn("w:num")) == "1"
+    assert _nonempty_texts(document)[-1] == "Plain page"
 
 
 # --- empty OCR result -------------------------------------------------------
