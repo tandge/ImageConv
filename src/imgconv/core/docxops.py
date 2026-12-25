@@ -44,6 +44,8 @@ _FONT_MAX_PT = 72.0
 _TABLE_MIN_SCORE = 0.5
 _GRID_HORIZONTAL_COVERAGE = 0.5
 _GRID_VERTICAL_COVERAGE = 0.5
+_TEXT_COLUMN_MIN_BOXES = 3
+_TEXT_COLUMN_MIN_ASPECT = 2.5
 
 _ORIGINAL_GET_OCR_ENGINE = ocrops.get_ocr_engine
 
@@ -542,6 +544,97 @@ def _median(values: Sequence[float]) -> float:
     return ordered[len(ordered) // 2]
 
 
+def _x_interval_columns(boxes: Sequence[_BoxLayout], slack: float) -> list[list[_BoxLayout]]:
+    ordered = sorted(boxes, key=lambda box: (box.x0, box.x1))
+    columns: list[list[_BoxLayout]] = []
+    bounds: list[list[float]] = []
+    for box in ordered:
+        if bounds and box.x0 <= bounds[-1][1] + slack:
+            bounds[-1][1] = max(bounds[-1][1], box.x1)
+            columns[-1].append(box)
+        else:
+            bounds.append([box.x0, box.x1])
+            columns.append([box])
+    return columns
+
+
+def _detect_text_columns(boxes: Sequence[_BoxLayout]) -> list[list[_BoxLayout]] | None:
+    """Detect side-by-side prose columns without a drawn table grid.
+
+    Two-column articles alternate OCR boxes across two x ranges, which the
+    legacy cell-alignment heuristic mistakes for a table.  Real table rows
+    are separated by vertical whitespace, whereas prose columns stack lines
+    densely from top to bottom; require dense vertical flow and a clear
+    gutter before treating x-clusters as running-text columns.
+    """
+
+    if len(boxes) < 2 * _TEXT_COLUMN_MIN_BOXES:
+        return None
+    heights = [box.height for box in boxes if box.height > 0]
+    widths = [box.x1 - box.x0 for box in boxes if box.x1 > box.x0]
+    if not heights or not widths:
+        return None
+    median_height = _median(heights)
+    median_width = _median(widths)
+    if median_width < _TEXT_COLUMN_MIN_ASPECT * median_height:
+        return None
+    slack = max(2.0, 0.5 * median_height)
+    columns = _x_interval_columns(boxes, slack)
+    if len(columns) < 2:
+        return None
+    if any(len(column) < _TEXT_COLUMN_MIN_BOXES for column in columns):
+        return None
+    columns.sort(key=lambda column: min(box.x0 for box in column))
+    column_rows = [_cluster_rows(column) for column in columns]
+    if any(len(rows) < _TEXT_COLUMN_MIN_BOXES for rows in column_rows):
+        return None
+    column_heights = [
+        _median([box.height for box in column if box.height > 0]) for column in columns
+    ]
+    if any(height <= 0 for height in column_heights):
+        return None
+    min_height = min(column_heights)
+    for left, right in zip(columns, columns[1:]):
+        left_right = max(box.x1 for box in left)
+        right_left = min(box.x0 for box in right)
+        if right_left - left_right < max(2.0, 0.5 * min_height):
+            return None
+    for rows, height in zip(column_rows, column_heights):
+        gaps = [next_row.min_y - row.max_y for row, next_row in zip(rows, rows[1:])]
+        threshold = max(2.0, 0.8 * height)
+        dense = sum(1 for gap in gaps if gap <= threshold)
+        if dense < math.ceil(0.8 * len(gaps)):
+            return None
+        if _median(gaps) > max(2.0, 0.6 * height):
+            return None
+    return columns
+
+
+def _shift_boxes_x(boxes: Sequence[_BoxLayout], delta: float) -> list[_BoxLayout]:
+    return [
+        _BoxLayout(
+            text=box.text,
+            x0=box.x0 - delta,
+            y0=box.y0,
+            x1=box.x1 - delta,
+            y1=box.y1,
+            score=box.score,
+        )
+        for box in boxes
+    ]
+
+
+def _emit_columns_as_paragraphs(
+    doc: object, columns: Sequence[Sequence[_BoxLayout]], page: _PagePlan
+) -> None:
+    """Emit each column top-to-bottom in left-to-right reading order."""
+
+    for column in columns:
+        left = min(box.x0 for box in column)
+        rows = _cluster_rows(_shift_boxes_x(column, left))
+        _emit_rows_as_paragraphs(doc, rows, page, 0.0)
+
+
 def _rows_form_table(rows: Sequence[_Row], tol: float) -> bool:
     if len(rows) < 2:
         return False
@@ -780,6 +873,10 @@ def _emit_page(doc: object, page: _PagePlan, warnings: list[str]) -> None:
                 warnings.append(TABLE_FALLBACK_WARNING)
                 _emit_rows_as_paragraphs(doc, _cluster_rows(page.boxes), page, 0.0)
                 return
+    columns = _detect_text_columns(page.boxes)
+    if columns is not None:
+        _emit_columns_as_paragraphs(doc, columns, page)
+        return
     rows = _cluster_rows(page.boxes)
     tol = _alignment_tolerance(page)
     prev_bottom = 0.0
