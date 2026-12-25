@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from imgconv.core import docxops
 from imgconv.core.converter import ConvertOptions
@@ -285,6 +285,122 @@ def test_native_table_restores_rows_columns_and_editable_cell_text(tmp_path, mon
     assert len(table.columns) == 2
     cells = [[cell.text for cell in row.cells] for row in table.rows]
     assert cells == [["姓名", "金额"], ["张三", "100"], ["李四", "200"]]
+
+
+def _grid_table_image(tmp_path: Path, name: str) -> Path:
+    """Draw a 3x4 ruled table whose middle row merges the two centre columns."""
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", (440, 340), (250, 250, 250))
+    draw = ImageDraw.Draw(image)
+    x_lines = [20, 120, 220, 320, 400]
+    y_lines = [40, 110, 180, 250]
+    for y in y_lines:
+        draw.line((x_lines[0], y, x_lines[-1], y), fill=(0, 0, 0), width=2)
+    row_x_lines = [
+        x_lines,
+        [20, 120, 320, 400],
+        x_lines,
+    ]
+    for (y0, y1), xs in zip(zip(y_lines, y_lines[1:]), row_x_lines):
+        for x in xs:
+            draw.line((x, y0, x, y1), fill=(0, 0, 0), width=2)
+    image.save(path, format="PNG")
+    return path
+
+
+def _grid_table_boxes() -> list[TextBox]:
+    return [
+        _box("Title", 150, 8, 290, 32),
+        _box("姓名", 30, 55, 95, 95),
+        _box("性别", 140, 55, 200, 95),
+        _box("出生", 240, 55, 300, 95),
+        _box("职务", 330, 55, 390, 95),
+        _box("单位", 30, 125, 95, 165),
+        _box("合并内容", 130, 125, 310, 165),
+        _box("值", 330, 125, 390, 165),
+        _box("A", 30, 195, 95, 235),
+        _box("B", 140, 195, 200, 235),
+        _box("C", 240, 195, 300, 235),
+        _box("D", 330, 195, 390, 235),
+        _box("Footer", 20, 285, 160, 315),
+    ]
+
+
+def test_drawn_grid_table_restores_lines_merges_and_body_order(tmp_path, monkeypatch):
+    src = _grid_table_image(tmp_path, "src/ruled.png")
+    engine = FakeEngine(_grid_table_boxes())
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "ruled.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions())
+
+    assert result.dst == dst
+    assert result.warnings == []
+    xml = _assert_clean_package(dst)
+    assert b"<w:tbl>" in xml
+    assert b"<w:gridSpan" in xml
+    document = _open_doc(dst)
+    kinds = [
+        child.tag.rsplit("}", 1)[-1]
+        for child in document.element.body.iterchildren()
+        if child.tag.rsplit("}", 1)[-1] in {"p", "tbl"}
+    ]
+    assert kinds == ["p", "tbl", "p"]
+    assert _nonempty_texts(document) == ["Title", "Footer"]
+    assert len(document.tables) == 1
+    table = document.tables[0]
+    assert table.style is not None
+    assert table.style.name == "Table Grid"
+    assert len(table.rows) == 3
+    assert len(table.columns) == 4
+    cells = [[cell.text for cell in row.cells] for row in table.rows]
+    assert cells == [
+        ["姓名", "性别", "出生", "职务"],
+        ["单位", "合并内容", "合并内容", "值"],
+        ["A", "B", "C", "D"],
+    ]
+    merged = table.rows[1]
+    unique_texts: list[str] = []
+    seen: set[int] = set()
+    for cell in merged.cells:
+        cell_id = id(cell._tc)
+        if cell_id not in seen:
+            seen.add(cell_id)
+            unique_texts.append(cell.text)
+    assert unique_texts == ["单位", "合并内容", "值"]
+
+
+def test_drawn_grid_table_add_failure_rolls_back_and_warns_once(tmp_path, monkeypatch):
+    from docx.document import Document as DocxDocument
+
+    original_add_table = DocxDocument.add_table
+
+    def flaky_add_table(self, rows, cols):
+        original_add_table(self, rows, cols)
+        raise RuntimeError("table boom")
+
+    monkeypatch.setattr(DocxDocument, "add_table", flaky_add_table)
+    src = _grid_table_image(tmp_path, "src/ruled_fail.png")
+    engine = FakeEngine(_grid_table_boxes())
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "ruled_fail.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions())
+
+    assert result.dst == dst
+    assert result.warnings == [TABLE_WARNING]
+    document = _open_doc(dst)
+    assert document.tables == []
+    assert _nonempty_texts(document) == [
+        "Title",
+        "姓名性别出生职务",
+        "单位合并内容值",
+        "A B C D",
+        "Footer",
+    ]
+    xml = _assert_clean_package(dst)
+    assert b"<w:tbl>" not in xml
 
 
 def test_text_and_table_keep_body_order(tmp_path, monkeypatch):

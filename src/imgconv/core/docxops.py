@@ -42,6 +42,8 @@ _A4_LONG_PT = 297.0 * 72.0 / 25.4
 _FONT_MIN_PT = 6.0
 _FONT_MAX_PT = 72.0
 _TABLE_MIN_SCORE = 0.5
+_GRID_HORIZONTAL_COVERAGE = 0.5
+_GRID_VERTICAL_COVERAGE = 0.5
 
 _ORIGINAL_GET_OCR_ENGINE = ocrops.get_ocr_engine
 
@@ -143,12 +145,26 @@ class _Row:
 
 
 @dataclass(frozen=True)
+class _DetectedTable:
+    """A table grid reconstructed from drawn horizontal/vertical lines."""
+
+    x_lines: tuple[float, ...]
+    row_bounds: tuple[tuple[float, float], ...]
+    row_spans: tuple[tuple[tuple[int, int], ...], ...]
+    left: float
+    right: float
+    top: float
+    bottom: float
+
+
+@dataclass(frozen=True)
 class _PagePlan:
     width_px: int
     height_px: int
     width_pt: float
     height_pt: float
     boxes: tuple[_BoxLayout, ...]
+    table: _DetectedTable | None = None
 
 
 def _elapsed_ms(started: float) -> int:
@@ -215,6 +231,154 @@ def _extract_boxes(raw_boxes: Sequence[object]) -> list[_BoxLayout]:
     return layouts
 
 
+def _line_centers(projection: Sequence[float], threshold: float, gap: int = 2) -> list[float]:
+    """Centres of projection runs whose coverage reaches *threshold*."""
+    runs: list[list[tuple[int, float]]] = []
+    current: list[tuple[int, float]] = []
+    last_index: int | None = None
+    for index, raw in enumerate(projection):
+        value = float(raw)
+        if value < threshold:
+            continue
+        if last_index is not None and index - last_index > gap:
+            runs.append(current)
+            current = []
+        current.append((index, value))
+        last_index = index
+    if current:
+        runs.append(current)
+    centers: list[float] = []
+    for run in runs:
+        total = sum(weight for _position, weight in run)
+        if total > 0:
+            centers.append(sum(position * weight for position, weight in run) / total)
+    return centers
+
+
+def _cluster_positions(positions: Sequence[float], tolerance: float) -> list[float]:
+    ordered = sorted(positions)
+    clusters: list[list[float]] = []
+    for position in ordered:
+        if clusters and position - clusters[-1][-1] <= tolerance:
+            clusters[-1].append(position)
+        else:
+            clusters.append([position])
+    return [sum(cluster) / len(cluster) for cluster in clusters]
+
+
+def _grid_from_region(
+    horizontal: object, vertical: object, left: int, top: int, width: int, height: int
+) -> _DetectedTable | None:
+    """Recover row/column boundaries from a connected table-line region."""
+    hor_region = horizontal[top : top + height, left : left + width]  # type: ignore[index]
+    hor_projection = (hor_region > 0).sum(axis=1)  # type: ignore[operator]
+    hor_threshold = max(1, int(round(_GRID_HORIZONTAL_COVERAGE * width)))
+    y_centers = [float(top + center) for center in _line_centers(hor_projection, hor_threshold)]
+    if len(y_centers) < 2:
+        return None
+
+    row_bounds: list[tuple[float, float]] = []
+    row_x_positions: list[list[float]] = []
+    for y0, y1 in zip(y_centers, y_centers[1:]):
+        top_i = int(round(y0))
+        bottom_i = int(round(y1))
+        if bottom_i - top_i < 3:
+            return None
+        segment = vertical[top_i + 1 : bottom_i, left : left + width]  # type: ignore[index]
+        if segment.shape[0] < 2:
+            return None
+        col_projection = (segment > 0).sum(axis=0)  # type: ignore[operator]
+        ver_threshold = max(1, int(math.ceil(_GRID_VERTICAL_COVERAGE * segment.shape[0])))
+        xs = [float(left + center) for center in _line_centers(col_projection, ver_threshold)]
+        if len(xs) < 2:
+            return None
+        row_bounds.append((y0, y1))
+        row_x_positions.append(xs)
+
+    x_tolerance = max(3.0, 0.008 * float(width))
+    all_x = [x for row in row_x_positions for x in row]
+    base_x = _cluster_positions(all_x, x_tolerance)
+    if len(base_x) < 3:
+        return None
+    if any(base_x[index + 1] - base_x[index] < 2.0 for index in range(len(base_x) - 1)):
+        return None
+    last_index = len(base_x) - 1
+    row_spans: list[tuple[tuple[int, int], ...]] = []
+    for xs in row_x_positions:
+        indices = sorted(
+            {min(range(len(base_x)), key=lambda index, px=x: abs(px - base_x[index])) for x in xs}
+        )
+        if not indices:
+            return None
+        if indices[0] != 0:
+            indices.insert(0, 0)
+        if indices[-1] != last_index:
+            indices.append(last_index)
+        if len(indices) < 2:
+            return None
+        spans = tuple((indices[index], indices[index + 1]) for index in range(len(indices) - 1))
+        if any(start >= end for start, end in spans):
+            return None
+        row_spans.append(spans)
+
+    return _DetectedTable(
+        x_lines=tuple(base_x),
+        row_bounds=tuple(row_bounds),
+        row_spans=tuple(row_spans),
+        left=base_x[0],
+        right=base_x[-1],
+        top=y_centers[0],
+        bottom=y_centers[-1],
+    )
+
+
+def _detect_table_grid(raster: object) -> _DetectedTable | None:
+    """Detect a drawn table grid in *raster* via adaptive line morphology.
+
+    Returns ``None`` (never raises) when OpenCV is unavailable, the raster is
+    blank, or no plausible multi-row/multi-column grid exists.  The caller
+    keeps the legacy OCR-geometry table heuristic as its fallback.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        convert = getattr(raster, "convert", None)
+        if convert is None:
+            return None
+        gray = np.asarray(convert("L"), dtype=np.uint8)
+        if gray.ndim != 2 or gray.size == 0:
+            return None
+        if int(gray.max()) - int(gray.min()) < 16:
+            return None
+        height, width = gray.shape
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+        if float(binary.mean()) > 0.6 * 255.0:
+            return None
+
+        hor_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(15, width // 30), 1))
+        ver_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(15, height // 30)))
+        horizontal = cv2.morphologyEx(binary, cv2.MORPH_OPEN, hor_kernel)
+        vertical = cv2.morphologyEx(binary, cv2.MORPH_OPEN, ver_kernel)
+        grid = cv2.bitwise_or(horizontal, vertical)
+        grid = cv2.dilate(grid, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(grid, connectivity=8)
+        candidates: list[tuple[int, int, int, int, int]] = []
+        for label in range(1, count):
+            left, top, w, h = (int(value) for value in stats[label][:4])
+            if w < 20 or h < 20:
+                continue
+            candidates.append((w * h, left, top, w, h))
+        candidates.sort(reverse=True)
+        for _area, left, top, w, h in candidates:
+            table = _grid_from_region(horizontal, vertical, left, top, w, h)
+            if table is not None:
+                return table
+    except Exception:
+        return None
+    return None
+
+
 def _cluster_rows(boxes: Sequence[_BoxLayout]) -> list[_Row]:
     ordered = sorted(boxes, key=lambda box: (box.center_y, box.x0))
     row_boxes: list[list[_BoxLayout]] = []
@@ -263,10 +427,10 @@ def _is_wide_char(char: str) -> bool:
     )
 
 
-def _join_row_text(row: _Row) -> str:
+def _concat_texts(texts: Sequence[str]) -> str:
     joined = ""
-    for box in row.boxes:
-        text = box.text.strip()
+    for raw in texts:
+        text = raw.strip()
         if not text:
             continue
         if not joined:
@@ -279,6 +443,10 @@ def _join_row_text(row: _Row) -> str:
         else:
             joined += " " + text
     return joined
+
+
+def _join_row_text(row: _Row) -> str:
+    return _concat_texts([box.text for box in row.boxes])
 
 
 def _row_height_px(row: _Row) -> float:
@@ -464,6 +632,124 @@ def _emit_table(doc: object, rows: Sequence[_Row]) -> object | None:
         return None
 
 
+def _boxes_mean_score(boxes: Sequence[_BoxLayout]) -> float:
+    if not boxes:
+        return 0.0
+    return sum(box.score for box in boxes) / len(boxes)
+
+
+def _assign_boxes_to_table(
+    boxes: Sequence[_BoxLayout], table: _DetectedTable
+) -> tuple[list[_BoxLayout], list[_BoxLayout], list[list[list[_BoxLayout]]]] | None:
+    """Map OCR boxes onto the detected grid; *None* means ambiguous layout."""
+    above: list[_BoxLayout] = []
+    below: list[_BoxLayout] = []
+    cell_boxes: list[list[list[_BoxLayout]]] = [[[] for _spans in row] for row in table.row_spans]
+    for box in boxes:
+        center_x = box.center_x
+        center_y = box.center_y
+        inside = table.left <= center_x <= table.right and table.top <= center_y <= table.bottom
+        if not inside:
+            if center_y < table.top:
+                above.append(box)
+            elif center_y > table.bottom:
+                below.append(box)
+            else:
+                return None
+            continue
+
+        row_index: int | None = None
+        for index, (top, bottom) in enumerate(table.row_bounds):
+            if top <= center_y <= bottom:
+                row_index = index
+                break
+        if row_index is None:
+            row_index = min(
+                range(len(table.row_bounds)),
+                key=lambda index: abs(center_y - sum(table.row_bounds[index]) / 2.0),
+            )
+        spans = table.row_spans[row_index]
+        cell_index: int | None = None
+        best_overlap = 0.0
+        best_cell = 0
+        for index, (start, end) in enumerate(spans):
+            x0 = table.x_lines[start]
+            x1 = table.x_lines[end]
+            if x0 <= center_x <= x1:
+                cell_index = index
+                break
+            overlap = min(box.x1, x1) - max(box.x0, x0)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_cell = index
+        if cell_index is None:
+            cell_index = (
+                best_cell
+                if best_overlap > 0
+                else min(
+                    range(len(spans)),
+                    key=lambda index: abs(
+                        center_x
+                        - sum(
+                            (
+                                table.x_lines[spans[index][0]],
+                                table.x_lines[spans[index][1]],
+                            )
+                        )
+                        / 2.0
+                    ),
+                )
+            )
+        cell_boxes[row_index][cell_index].append(box)
+    return above, below, cell_boxes
+
+
+def _join_cell_texts(
+    cell_boxes: Sequence[Sequence[Sequence[_BoxLayout]]],
+) -> list[list[str]]:
+    texts: list[list[str]] = []
+    for row_boxes in cell_boxes:
+        row_texts: list[str] = []
+        for boxes in row_boxes:
+            ordered = sorted(boxes, key=lambda box: (box.y0, box.x0))
+            lines = _cluster_rows(ordered) if ordered else []
+            row_texts.append(_concat_texts([_join_row_text(line) for line in lines]))
+        texts.append(row_texts)
+    return texts
+
+
+def _emit_detected_table(
+    doc: object, table: _DetectedTable, cell_texts: Sequence[Sequence[str]]
+) -> object | None:
+    """Append a native Word table matching the detected grid and merges."""
+    columns = len(table.x_lines) - 1
+    body = getattr(getattr(doc, "element"), "body")
+    before = len(getattr(doc, "tables"))
+    try:
+        word_table = doc.add_table(rows=len(table.row_bounds), cols=columns)  # type: ignore[attr-defined]
+        try:
+            word_table.style = "Table Grid"  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        for row_index, spans in enumerate(table.row_spans):
+            texts = cell_texts[row_index]
+            for cell_index, (start, end) in enumerate(spans):
+                cell = word_table.cell(row_index, start)  # type: ignore[attr-defined]
+                if end - start > 1:
+                    cell = cell.merge(word_table.cell(row_index, end - 1))  # type: ignore[attr-defined]
+                cell.text = texts[cell_index]
+        return word_table
+    except Exception:
+        try:
+            from docx.oxml.ns import qn
+
+            for extra in body.findall(qn("w:tbl"))[before:]:
+                body.remove(extra)
+        except Exception:
+            pass
+        return None
+
+
 def _rows_bottom_pt(rows: Sequence[_Row], page: _PagePlan, prev_bottom_pt: float) -> float:
     bottom = max(row.max_y for row in rows)
     return max(prev_bottom_pt, _y_to_pt(page, bottom))
@@ -473,6 +759,27 @@ def _emit_page(doc: object, page: _PagePlan, warnings: list[str]) -> None:
     if not page.boxes:
         doc.add_paragraph()  # type: ignore[attr-defined]
         return
+    if page.table is not None:
+        assigned = _assign_boxes_to_table(page.boxes, page.table)
+        if assigned is not None:
+            above, below, cell_boxes = assigned
+            inside = [box for row in cell_boxes for cell in row for box in cell]
+            if inside and _boxes_mean_score(inside) >= _TABLE_MIN_SCORE:
+                body = getattr(getattr(doc, "element"), "body")
+                original_children = set(body.iterchildren())
+                prev_bottom = _emit_rows_as_paragraphs(doc, _cluster_rows(above), page, 0.0)
+                cell_texts = _join_cell_texts(cell_boxes)
+                word_table = _emit_detected_table(doc, page.table, cell_texts)
+                if word_table is not None:
+                    prev_bottom = max(prev_bottom, _y_to_pt(page, page.table.bottom))
+                    _emit_rows_as_paragraphs(doc, _cluster_rows(below), page, prev_bottom)
+                    return
+                for child in list(body.iterchildren()):
+                    if child not in original_children:
+                        body.remove(child)
+                warnings.append(TABLE_FALLBACK_WARNING)
+                _emit_rows_as_paragraphs(doc, _cluster_rows(page.boxes), page, 0.0)
+                return
     rows = _cluster_rows(page.boxes)
     tol = _alignment_tolerance(page)
     prev_bottom = 0.0
@@ -687,6 +994,7 @@ def export_docx_item(src: Path, dst: Path, opts: ConvertOptions) -> DocxExportRe
             width_pt, height_pt = _resolve_page_size(source, opts, raster)
             engine = get_ocr_engine(opts.ocr_lang, opts.ocr_model_dir)
             raw_boxes = list(engine.recognize(raster) or [])
+            table_grid = _detect_table_grid(raster)
         finally:
             _safe_close_raster(raster)
     except Exception as exc:
@@ -701,6 +1009,7 @@ def export_docx_item(src: Path, dst: Path, opts: ConvertOptions) -> DocxExportRe
         width_pt=width_pt,
         height_pt=height_pt,
         boxes=tuple(boxes),
+        table=table_grid,
     )
     document, warnings = _render_document([plan])
     _save_document_atomic(document, target)
@@ -769,6 +1078,7 @@ def export_merged_docx(items: Sequence[tuple[Path, ConvertOptions]], dst: Path) 
                 src_dpi_default = _src_dpi_default(raster, opts)
                 width_pt, height_pt = _resolve_page_size(source, opts, raster)
                 raw_boxes = list(engine.recognize(raster) or [])
+                table_grid = _detect_table_grid(raster)
             finally:
                 _safe_close_raster(raster)
             boxes = _extract_boxes(raw_boxes)
@@ -780,6 +1090,7 @@ def export_merged_docx(items: Sequence[tuple[Path, ConvertOptions]], dst: Path) 
                     width_pt=width_pt,
                     height_pt=height_pt,
                     boxes=tuple(boxes),
+                    table=table_grid,
                 )
             )
             records.append(
