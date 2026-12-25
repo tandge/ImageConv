@@ -5,12 +5,15 @@ core code paths that never export Word never load ``docx``/``lxml``
 (ADR-39/ADR-40).  OCR reuses exactly the FR-22 pipeline:
 ``converter.prepare_page`` (including the FR-15 scan switches and FR-14 DPI
 resampling) followed by ``ocrops.get_ocr_engine`` / ``OcrEngine.recognize``
-on the final raster.  The output contains only native editable paragraphs
-and tables -- no page image or screenshot is ever embedded.
+on the final raster.  The output contains native editable paragraphs and
+tables plus cropped illustration/photo/chart regions restored as Word
+pictures at approximate original positions; the page itself is never
+embedded as a background image or screenshot.
 """
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import tempfile
@@ -46,6 +49,18 @@ _GRID_HORIZONTAL_COVERAGE = 0.5
 _GRID_VERTICAL_COVERAGE = 0.5
 _TEXT_COLUMN_MIN_BOXES = 3
 _TEXT_COLUMN_MIN_ASPECT = 2.5
+
+#: Image/figure region detection (issue #94).  Non-text content is anything
+#: dark or colourful outside OCR text boxes and detected table grids; a
+#: large, densely closed connected region is treated as an illustration.
+_IMAGE_DARK_LEVEL = 190
+_IMAGE_CHROMA_LEVEL = 35
+_IMAGE_SATURATION_LEVEL = 45
+_IMAGE_MIN_FILL_RATIO = 0.5
+_IMAGE_MIN_ACTIVITY_RATIO = 0.55
+_IMAGE_MAX_AREA_RATIO = 0.6
+_TABLE_WHITE_LEVEL = 225
+_TABLE_MIN_WHITE_RATIO = 0.45
 
 _ORIGINAL_GET_OCR_ENGINE = ocrops.get_ocr_engine
 
@@ -160,6 +175,25 @@ class _DetectedTable:
 
 
 @dataclass(frozen=True)
+class _ImageRegion:
+    """A cropped illustration/photo/chart region restored as a Word picture."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    data: bytes
+
+    @property
+    def width(self) -> int:
+        return max(0, self.x1 - self.x0)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.y1 - self.y0)
+
+
+@dataclass(frozen=True)
 class _PagePlan:
     width_px: int
     height_px: int
@@ -167,6 +201,7 @@ class _PagePlan:
     height_pt: float
     boxes: tuple[_BoxLayout, ...]
     table: _DetectedTable | None = None
+    images: tuple[_ImageRegion, ...] = ()
 
 
 def _elapsed_ms(started: float) -> int:
@@ -374,11 +409,196 @@ def _detect_table_grid(raster: object) -> _DetectedTable | None:
         candidates.sort(reverse=True)
         for _area, left, top, w, h in candidates:
             table = _grid_from_region(horizontal, vertical, left, top, w, h)
-            if table is not None:
+            if table is None:
+                continue
+            if _table_region_is_paper_like(gray, table):
                 return table
     except Exception:
         return None
     return None
+
+
+def _table_region_is_paper_like(gray: object, table: _DetectedTable) -> bool:
+    """Reject photo/textured blocks whose edges mimic a table grid.
+
+    A real ruled table is dark lines over a mostly white paper background;
+    high-coverage photographic content produces grid-like edges but is not
+    mostly white.
+    """
+
+    try:
+        height, width = gray.shape[:2]  # type: ignore[attr-defined]
+        x0 = max(0, int(math.floor(table.left)))
+        y0 = max(0, int(math.floor(table.top)))
+        x1 = min(width, int(math.ceil(table.right)))
+        y1 = min(height, int(math.ceil(table.bottom)))
+        if x1 <= x0 or y1 <= y0:
+            return False
+        region = gray[y0:y1, x0:x1]  # type: ignore[index]
+        return float((region >= _TABLE_WHITE_LEVEL).mean()) >= _TABLE_MIN_WHITE_RATIO
+    except Exception:
+        return False
+
+
+def _image_activity_mask(rgb: object, boxes: Sequence[_BoxLayout], table: _DetectedTable | None):
+    """Return a boolean array of non-text image activity and the gray image."""
+    import cv2
+    import numpy as np
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)  # type: ignore[arg-type]
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)  # type: ignore[arg-type]
+    height, width = gray.shape[:2]
+    chroma = rgb.max(axis=2).astype(np.int16) - rgb.min(axis=2)  # type: ignore[attr-defined]
+    activity = (
+        (gray < _IMAGE_DARK_LEVEL)
+        | (chroma > _IMAGE_CHROMA_LEVEL)
+        | (hsv[:, :, 1] > _IMAGE_SATURATION_LEVEL)
+    )
+    excluded = np.zeros((height, width), dtype=bool)
+    for box in boxes:
+        x0 = max(0, min(width, int(math.floor(box.x0)) - 2))
+        y0 = max(0, min(height, int(math.floor(box.y0)) - 2))
+        x1 = max(0, min(width, int(math.ceil(box.x1)) + 3))
+        y1 = max(0, min(height, int(math.ceil(box.y1)) + 3))
+        if x1 > x0 and y1 > y0:
+            excluded[y0:y1, x0:x1] = True
+    if table is not None:
+        x0 = max(0, min(width, int(math.floor(table.left)) - 2))
+        y0 = max(0, min(height, int(math.floor(table.top)) - 2))
+        x1 = max(0, min(width, int(math.ceil(table.right)) + 3))
+        y1 = max(0, min(height, int(math.ceil(table.bottom)) + 3))
+        if x1 > x0 and y1 > y0:
+            excluded[y0:y1, x0:x1] = True
+    return activity & ~excluded, gray
+
+
+def _absorb_boxes_into_region(
+    bounds: tuple[int, int, int, int],
+    boxes: Sequence[_BoxLayout],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    """Grow a region to include OCR boxes centred inside it (chart labels)."""
+    x0, y0, x1, y1 = bounds
+    changed = True
+    while changed:
+        changed = False
+        for box in boxes:
+            if not (x0 <= box.center_x <= x1 and y0 <= box.center_y <= y1):
+                continue
+            nx0 = max(0, min(x0, int(math.floor(box.x0)) - 1))
+            ny0 = max(0, min(y0, int(math.floor(box.y0)) - 1))
+            nx1 = min(width, max(x1, int(math.ceil(box.x1)) + 2))
+            ny1 = min(height, max(y1, int(math.ceil(box.y1)) + 2))
+            if (nx0, ny0, nx1, ny1) != (x0, y0, x1, y1):
+                x0, y0, x1, y1 = nx0, ny0, nx1, ny1
+                changed = True
+    return x0, y0, x1, y1
+
+
+def _detect_image_bounds(
+    raster: object, boxes: Sequence[_BoxLayout], table: _DetectedTable | None
+) -> list[tuple[int, int, int, int]]:
+    """Detect illustration/photo/chart rectangles in *raster*.
+
+    OCR text boxes and detected table grids are masked out; remaining dark
+    or colourful pixels are morphologically closed and large, densely filled
+    connected components become image regions.  Never raises.
+    """
+    try:
+        import cv2
+        import numpy as np
+
+        convert = getattr(raster, "convert", None)
+        if convert is None:
+            return []
+        rgb = np.asarray(convert("RGB"), dtype=np.uint8)
+        if rgb.ndim != 3 or rgb.size == 0:
+            return []
+        height, width = rgb.shape[:2]
+        activity, _gray = _image_activity_mask(rgb, boxes, table)
+        if not bool(activity.any()):
+            return []
+        kernel_size = max(9, int(round(min(height, width) * 0.02)) // 2 * 2 + 1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_size, kernel_size))
+        closed = cv2.morphologyEx(activity.astype(np.uint8) * 255, cv2.MORPH_CLOSE, kernel)
+        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+        page_area = float(width * height)
+        min_side = max(20, int(round(min(height, width) * 0.04)))
+        min_area = max(1600.0, 0.01 * page_area)
+        bounds: list[tuple[int, int, int, int]] = []
+        for label in range(1, count):
+            left, top, w, h, area = (int(value) for value in stats[label][:5])
+            if w < min_side or h < min_side:
+                continue
+            bbox_area = float(w * h)
+            if bbox_area < min_area or bbox_area > _IMAGE_MAX_AREA_RATIO * page_area:
+                continue
+            if area / bbox_area < _IMAGE_MIN_FILL_RATIO:
+                continue
+            component = labels[top : top + h, left : left + w] == label
+            active = activity[top : top + h, left : left + w] & component
+            ys, xs = np.where(active)
+            if len(xs) == 0:
+                continue
+            candidate = (
+                left + int(xs.min()),
+                top + int(ys.min()),
+                left + int(xs.max()) + 1,
+                top + int(ys.max()) + 1,
+            )
+            cx0, cy0, cx1, cy1 = candidate
+            candidate_activity = float(activity[cy0:cy1, cx0:cx1].mean())
+            if candidate_activity < _IMAGE_MIN_ACTIVITY_RATIO:
+                continue
+            candidate = _absorb_boxes_into_region(candidate, boxes, width, height)
+            x0, y0, x1, y1 = candidate
+            expanded_area = float((x1 - x0) * (y1 - y0))
+            if expanded_area > _IMAGE_MAX_AREA_RATIO * page_area:
+                continue
+            bounds.append(candidate)
+        bounds.sort(key=lambda value: (value[1], value[0]))
+        return bounds
+    except Exception:
+        return []
+
+
+def _extract_page_images(
+    raster: object, boxes: Sequence[_BoxLayout], table: _DetectedTable | None
+) -> tuple[_ImageRegion, ...]:
+    """Crop detected image regions from *raster* into PNG bytes."""
+    bounds = _detect_image_bounds(raster, boxes, table)
+    if not bounds:
+        return ()
+    regions: list[_ImageRegion] = []
+    for x0, y0, x1, y1 in bounds:
+        try:
+            crop = raster.crop((x0, y0, x1, y1))  # type: ignore[attr-defined]
+            buffer = io.BytesIO()
+            crop.save(buffer, format="PNG")
+            data = buffer.getvalue()
+        except Exception:
+            continue
+        if not data:
+            continue
+        regions.append(_ImageRegion(x0=x0, y0=y0, x1=x1, y1=y1, data=data))
+    return tuple(regions)
+
+
+def _drop_boxes_inside_images(
+    boxes: Sequence[_BoxLayout], images: Sequence[_ImageRegion]
+) -> list[_BoxLayout]:
+    if not images:
+        return list(boxes)
+    kept: list[_BoxLayout] = []
+    for box in boxes:
+        if any(
+            image.x0 <= box.center_x <= image.x1 and image.y0 <= box.center_y <= image.y1
+            for image in images
+        ):
+            continue
+        kept.append(box)
+    return kept
 
 
 def _cluster_rows(boxes: Sequence[_BoxLayout]) -> list[_Row]:
@@ -948,10 +1168,95 @@ def _rows_bottom_pt(rows: Sequence[_Row], page: _PagePlan, prev_bottom_pt: float
     return max(prev_bottom_pt, _y_to_pt(page, bottom))
 
 
-def _emit_page(doc: object, page: _PagePlan, warnings: list[str]) -> None:
-    if not page.boxes:
-        doc.add_paragraph()  # type: ignore[attr-defined]
+def _emu_from_pt(value: float) -> int:
+    return int(round(value * 12700.0))
+
+
+def _floating_position(tag: str, offset_emu: int) -> object:
+    from docx.oxml import OxmlElement
+
+    position = OxmlElement(tag)
+    position.set("relativeFrom", "page")
+    offset = OxmlElement("wp:posOffset")
+    offset.text = str(offset_emu)
+    position.append(offset)
+    return position
+
+
+def _anchor_picture(run: object, page: _PagePlan, image: _ImageRegion, z_index: int) -> bool:
+    """Convert an inline picture run into a page-anchored Word drawing."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    drawing = run._r.find(qn("w:drawing"))  # type: ignore[attr-defined]
+    if drawing is None:
+        return False
+    inline = drawing.find(qn("wp:inline"))
+    if inline is None:
+        return False
+    x_pt = max(0.0, min(_x_to_pt(page, image.x0), page.width_pt))
+    y_pt = max(0.0, min(_y_to_pt(page, image.y0), page.height_pt))
+    anchor = OxmlElement("wp:anchor")
+    for key, value in (
+        ("distT", "0"),
+        ("distB", "0"),
+        ("distL", "0"),
+        ("distR", "0"),
+        ("simplePos", "0"),
+        ("relativeHeight", str(251658240 + z_index)),
+        ("behindDoc", "0"),
+        ("locked", "0"),
+        ("layoutInCell", "1"),
+        ("allowOverlap", "1"),
+    ):
+        anchor.set(key, value)
+    simple_pos = OxmlElement("wp:simplePos")
+    simple_pos.set("x", "0")
+    simple_pos.set("y", "0")
+    anchor.append(simple_pos)
+    anchor.append(_floating_position("wp:positionH", _emu_from_pt(x_pt)))
+    anchor.append(_floating_position("wp:positionV", _emu_from_pt(y_pt)))
+    for child_tag in ("wp:extent", "wp:effectExtent"):
+        child = inline.find(qn(child_tag))
+        if child is not None:
+            anchor.append(child)
+    wrap = OxmlElement("wp:wrapSquare")
+    wrap.set("wrapText", "bothSides")
+    anchor.append(wrap)
+    for child_tag in ("wp:docPr", "wp:cNvGraphicFramePr", "a:graphic"):
+        child = inline.find(qn(child_tag))
+        if child is not None:
+            anchor.append(child)
+    drawing.replace(inline, anchor)
+    return True
+
+
+def _emit_page_images(paragraph: object, page: _PagePlan) -> None:
+    """Insert cropped image regions as floating pictures on the page."""
+    if not page.images:
         return
+    from docx.shared import Pt
+
+    for index, image in enumerate(page.images):
+        width_pt = _x_to_pt(page, image.width)
+        height_pt = _y_to_pt(page, image.height)
+        if width_pt <= 0 or height_pt <= 0:
+            continue
+        x_pt = max(0.0, _x_to_pt(page, image.x0))
+        y_pt = max(0.0, _y_to_pt(page, image.y0))
+        width_pt = min(width_pt, max(1.0, page.width_pt - min(x_pt, page.width_pt)))
+        height_pt = min(height_pt, max(1.0, page.height_pt - min(y_pt, page.height_pt)))
+        try:
+            run = paragraph.add_run()  # type: ignore[attr-defined]
+            run.add_picture(  # type: ignore[attr-defined]
+                io.BytesIO(image.data), width=Pt(width_pt), height=Pt(height_pt)
+            )
+            _anchor_picture(run, page, image, index)
+        except Exception:
+            continue
+
+
+def _emit_page_flow(doc: object, page: _PagePlan, warnings: list[str]) -> None:
     if page.table is not None:
         assigned = _assign_boxes_to_table(page.boxes, page.table)
         if assigned is not None:
@@ -1039,6 +1344,20 @@ def _emit_page(doc: object, page: _PagePlan, warnings: list[str]) -> None:
         warnings.append(TABLE_FALLBACK_WARNING)
         prev_bottom = _emit_rows_as_paragraphs(doc, region, page, prev_bottom)
         index = end
+
+
+def _emit_page(doc: object, page: _PagePlan, warnings: list[str]) -> None:
+    before = len(doc.paragraphs)  # type: ignore[attr-defined]
+    if not page.boxes:
+        paragraph = doc.add_paragraph()  # type: ignore[attr-defined]
+    else:
+        _emit_page_flow(doc, page, warnings)
+        paragraphs = doc.paragraphs  # type: ignore[attr-defined]
+        if len(paragraphs) > before:
+            paragraph = paragraphs[before]
+        else:
+            paragraph = doc.add_paragraph()  # type: ignore[attr-defined]
+    _emit_page_images(paragraph, page)
 
 
 def _a4_size(width_px: int, height_px: int) -> tuple[float, float]:
@@ -1200,14 +1519,16 @@ def export_docx_item(src: Path, dst: Path, opts: ConvertOptions) -> DocxExportRe
             width_pt, height_pt = _resolve_page_size(source, opts, raster)
             engine = get_ocr_engine(opts.ocr_lang, opts.ocr_model_dir)
             raw_boxes = list(engine.recognize(raster) or [])
+            boxes = _extract_boxes(raw_boxes)
             table_grid = _detect_table_grid(raster)
+            images = _extract_page_images(raster, boxes, table_grid)
         finally:
             _safe_close_raster(raster)
     except Exception as exc:
         record = _failed_record(source, target, exc, started)
         return DocxExportResult(dst=None, pages=0, records=[record], warnings=[])
 
-    boxes = _extract_boxes(raw_boxes)
+    boxes = _drop_boxes_inside_images(boxes, images)
     ocr_chars = _ocr_char_count(raw_boxes)
     plan = _PagePlan(
         width_px=width_px,
@@ -1216,6 +1537,7 @@ def export_docx_item(src: Path, dst: Path, opts: ConvertOptions) -> DocxExportRe
         height_pt=height_pt,
         boxes=tuple(boxes),
         table=table_grid,
+        images=images,
     )
     document, warnings = _render_document([plan])
     _save_document_atomic(document, target)
@@ -1284,10 +1606,12 @@ def export_merged_docx(items: Sequence[tuple[Path, ConvertOptions]], dst: Path) 
                 src_dpi_default = _src_dpi_default(raster, opts)
                 width_pt, height_pt = _resolve_page_size(source, opts, raster)
                 raw_boxes = list(engine.recognize(raster) or [])
+                boxes = _extract_boxes(raw_boxes)
                 table_grid = _detect_table_grid(raster)
+                images = _extract_page_images(raster, boxes, table_grid)
             finally:
                 _safe_close_raster(raster)
-            boxes = _extract_boxes(raw_boxes)
+            boxes = _drop_boxes_inside_images(boxes, images)
             ocr_chars = _ocr_char_count(raw_boxes)
             plans.append(
                 _PagePlan(
@@ -1297,6 +1621,7 @@ def export_merged_docx(items: Sequence[tuple[Path, ConvertOptions]], dst: Path) 
                     height_pt=height_pt,
                     boxes=tuple(boxes),
                     table=table_grid,
+                    images=images,
                 )
             )
             records.append(

@@ -3,12 +3,14 @@
 Covers PRD FR-30/AC-46 and ARCHITECTURE.md §11.12 at the core layer without
 importing PySide6.  OCR runs through deterministic fake engines while output
 files are verified with ``python-docx`` readback plus raw zip/ElementTree
-package inspection (no ``word/media/*`` and no drawing/pict elements).
+package inspection (clean pages contain no ``word/media/*`` or drawing/pict
+elements; mixed-layout illustration regions are restored as cropped pictures).
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -111,6 +113,63 @@ def _open_doc(path: Path):
     from docx import Document
 
     return Document(str(path))
+
+
+_WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+
+
+def _mixed_photo_page(
+    tmp_path: Path,
+    name: str,
+    photo: tuple[int, int, int, int] = (60, 200, 300, 360),
+    *,
+    size: tuple[int, int] = (500, 792),
+    grayscale: bool = False,
+) -> Path:
+    """Create a deterministic page with text room and a photographic block."""
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", size, (250, 250, 250))
+    draw = ImageDraw.Draw(image)
+    x0, y0, x1, y1 = photo
+    if grayscale:
+        draw.rectangle([x0, y0, x1, y1], fill=(80, 80, 80))
+        draw.rectangle([x0 + 20, y0 + 20, x0 + 110, y0 + 95], fill=(150, 150, 150))
+    else:
+        draw.rectangle([x0, y0, x1, y1], fill=(25, 145, 205))
+        draw.rectangle([x0 + 18, y0 + 20, x0 + 110, y0 + 100], fill=(235, 70, 45))
+        draw.rectangle([x0 + 130, y0 + 50, x1 - 18, y1 - 30], fill=(245, 220, 45))
+    image.save(path, format="PNG")
+    return path
+
+
+def _package_pictures(path: Path) -> tuple[list[dict[str, object]], list[bytes]]:
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        media = [archive.read(name) for name in sorted(names) if name.startswith("word/media/")]
+        xml = archive.read("word/document.xml")
+    root = ET.fromstring(xml)
+    anchors: list[dict[str, object]] = []
+    for anchor in root.iter(f"{{{_WP_NS}}}anchor"):
+        position_h = anchor.find(f"{{{_WP_NS}}}positionH")
+        position_v = anchor.find(f"{{{_WP_NS}}}positionV")
+        extent = anchor.find(f"{{{_WP_NS}}}extent")
+        assert position_h is not None and position_v is not None and extent is not None
+        offset_h = position_h.find(f"{{{_WP_NS}}}posOffset")
+        offset_v = position_v.find(f"{{{_WP_NS}}}posOffset")
+        assert offset_h is not None and offset_v is not None
+        anchors.append(
+            {
+                "x": int(offset_h.text or "0"),
+                "y": int(offset_v.text or "0"),
+                "cx": int(extent.get("cx", "0")),
+                "cy": int(extent.get("cy", "0")),
+                "relative_h": position_h.get("relativeFrom"),
+                "relative_v": position_v.get("relativeFrom"),
+                "wrap": anchor.find(f"{{{_WP_NS}}}wrapSquare") is not None,
+            }
+        )
+    return anchors, media
 
 
 def _nonempty_texts(document) -> list[str]:
@@ -603,6 +662,126 @@ def test_column_layout_does_not_leak_into_following_merged_page(tmp_path, monkey
     assert first is not None and first.get(qn("w:num")) == "2"
     assert second is not None and second.get(qn("w:num")) == "1"
     assert _nonempty_texts(document)[-1] == "Plain page"
+
+
+# --- mixed-layout illustration restoration (issue #94) ----------------------
+
+
+def test_mixed_layout_restores_photo_crop_at_approximate_position_and_size(tmp_path, monkeypatch):
+    src = _mixed_photo_page(tmp_path, "src/mixed_photo.png", (60, 200, 300, 360))
+    boxes = [
+        _box("Title", 60, 40, 180, 60),
+        _box("Side note", 330, 220, 470, 240),
+        _box("Bottom", 60, 420, 200, 440),
+    ]
+    engine = FakeEngine(boxes)
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "mixed_photo.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions())
+
+    assert result.dst == dst
+    assert result.pages == 1
+    assert result.warnings == []
+    assert result.records[0].status == "success"
+    anchors, media = _package_pictures(dst)
+    assert len(anchors) == 1
+    assert len(media) == 1
+    anchor = anchors[0]
+    assert anchor["relative_h"] == "page"
+    assert anchor["relative_v"] == "page"
+    assert anchor["wrap"] is True
+    with zipfile.ZipFile(dst) as archive:
+        xml = archive.read("word/document.xml")
+    assert b"<wp:inline" not in xml
+    assert b"<w:drawing>" in xml
+
+    cropped = Image.open(io.BytesIO(media[0]))
+    assert abs(cropped.width - 240) <= 4
+    assert abs(cropped.height - 160) <= 4
+    assert cropped.width * cropped.height < 0.5 * 500 * 792
+    corner = cropped.getpixel((4, 4))
+    assert corner[2] > 150 and corner[0] < 120
+
+    document = _open_doc(dst)
+    page_width_pt = document.sections[0].page_width.pt
+    page_height_pt = document.sections[0].page_height.pt
+    x_px = (float(anchor["x"]) / 12700.0) * 500.0 / page_width_pt
+    y_px = (float(anchor["y"]) / 12700.0) * 792.0 / page_height_pt
+    width_px = (float(anchor["cx"]) / 12700.0) * 500.0 / page_width_pt
+    height_px = (float(anchor["cy"]) / 12700.0) * 792.0 / page_height_pt
+    assert abs(x_px - 60) <= 4
+    assert abs(y_px - 200) <= 4
+    assert abs(width_px - cropped.width) <= 1
+    assert abs(height_px - cropped.height) <= 1
+    assert _nonempty_texts(document) == ["Title", "Side note", "Bottom"]
+
+
+def test_mixed_layout_grayscale_figure_suppresses_ocr_text_inside_region(tmp_path, monkeypatch):
+    src = _mixed_photo_page(tmp_path, "src/mixed_gray.png", (100, 150, 340, 320), grayscale=True)
+    boxes = [
+        _box("Inside label", 150, 200, 270, 225),
+        _box("Caption", 100, 350, 260, 372),
+    ]
+    engine = FakeEngine(boxes)
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "mixed_gray.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions())
+
+    assert result.dst == dst
+    anchors, media = _package_pictures(dst)
+    assert len(anchors) == 1
+    assert len(media) == 1
+    cropped = Image.open(io.BytesIO(media[0]))
+    assert abs(cropped.width - 240) <= 4
+    assert abs(cropped.height - 170) <= 4
+    assert cropped.convert("L").getpixel((5, 5)) < 180
+    assert _nonempty_texts(_open_doc(dst)) == ["Caption"]
+
+
+def test_image_region_validation_rejects_photo_but_accepts_paper_table():
+    import numpy as np
+
+    table = docxops._DetectedTable(
+        x_lines=(10.0, 60.0, 110.0),
+        row_bounds=((10.0, 50.0), (50.0, 90.0)),
+        row_spans=(((0, 1), (1, 2)), ((0, 1), (1, 2))),
+        left=10.0,
+        right=110.0,
+        top=10.0,
+        bottom=90.0,
+    )
+    photo = np.full((100, 120), 80, dtype=np.uint8)
+    assert docxops._table_region_is_paper_like(photo, table) is False
+    paper = np.full((100, 120), 250, dtype=np.uint8)
+    assert docxops._table_region_is_paper_like(paper, table) is True
+
+
+def test_merged_docx_restores_image_only_page_without_losing_text_pages(tmp_path, monkeypatch):
+    src_photo = _mixed_photo_page(tmp_path, "src/photo.png", (50, 180, 250, 320))
+    src_plain = _png(tmp_path, "src/plain.png", (400, 300))
+
+    def respond(img: Image.Image) -> list[TextBox]:
+        if img.width == 500:
+            return [_box("Photo page", 50, 40, 180, 60)]
+        return [_box("Plain page", 20, 40, 160, 64)]
+
+    engine = FakeEngine(responder=respond)
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "merged_photo.docx")
+
+    result = docxops.export_merged_docx(
+        [(src_photo, ConvertOptions()), (src_plain, ConvertOptions())], dst
+    )
+
+    assert result.dst == dst
+    assert result.pages == 2
+    assert result.warnings == []
+    anchors, media = _package_pictures(dst)
+    assert len(anchors) == 1
+    assert len(media) == 1
+    assert _nonempty_texts(_open_doc(dst)) == ["Photo page", "Plain page"]
 
 
 # --- empty OCR result -------------------------------------------------------
