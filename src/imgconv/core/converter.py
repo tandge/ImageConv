@@ -120,6 +120,10 @@ class ConvertOptions:
     ``pdf_page`` (T-GUI-14, FR-29/AC-45) selects a zero-based page of a PDF
     source to rasterize via :func:`imgconv.core.pdfimport.render_pdf_page`;
     the CLI never sets it (``None`` keeps the existing image decode path).
+    ``phone_optimize`` (T-GUI-19, FR-31/ADR-41) enables the phone-photo
+    optimisation sub-pipeline inside ``apply_scan_pipeline``; it is set by
+    the GUI only and the CLI never sets it (FR-15 parameters and the 64
+    switch combinations stay unchanged).
     """
 
     quality: int = 85
@@ -141,6 +145,7 @@ class ConvertOptions:
     contrast: int | str | None = None
     grayscale: bool = False
     bw: bool = False
+    phone_optimize: bool = False
     ocr: bool = False
     ocr_lang: str = "ch"
     ocr_model_dir: Path | None = None

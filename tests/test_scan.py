@@ -63,6 +63,7 @@ _ROTATE = {
         {"orient": "auto"},
         {"deskew": True},
         {"trim": True},
+        {"phone_optimize": True},
         {"brightness": "auto"},
         {"contrast": 0},
         {"grayscale": True},
@@ -594,7 +595,8 @@ def test_auto_tone_pipeline_output_is_byte_identical(make_noise_image, tmp_path)
     record_auto = convert_one(src, auto, "bmp", ConvertOptions(brightness="auto", contrast="auto"))
     assert record_plain.status == record_auto.status == "success"
     assert plain.read_bytes() == auto.read_bytes()  # lossless, deterministic
-    assert record_auto.steps[4].status == "no-op"  # the tone step record agrees
+    by_name = {step.name: step.status for step in record_auto.steps}
+    assert by_name["tone"] == "no-op"  # the tone step record agrees
 
 
 # --- EXIF reset / alpha / metadata through the geometry steps -----------------------

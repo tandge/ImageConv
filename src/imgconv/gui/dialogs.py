@@ -909,6 +909,7 @@ class ImageProcessDialog(QDialog):
             self._build_contrast_group,
             self._build_color_group,
             self._build_dpi_group,
+            self._build_phone_group,
         )
         for index, builder in enumerate(builders):
             body_layout.addWidget(builder())
@@ -1128,6 +1129,13 @@ class ImageProcessDialog(QDialog):
         layout.addWidget(self.dpi_subs)
         return group
 
+    def _build_phone_group(self) -> QWidget:
+        group, layout = self._new_group()
+        self.phone_check = _CheckBox(strings.STRINGS["dialog.process.opt.phone"], group)
+        self.phone_check.setObjectName("processPhoneCheck")
+        layout.addWidget(self.phone_check)
+        return group
+
     def _build_hint(self) -> QWidget:
         container = QWidget(self.panel)
         container.setObjectName("processHint")
@@ -1278,6 +1286,7 @@ class ImageProcessDialog(QDialog):
             self.grayscale_check,
             self.bw_check,
             self.dpi_check,
+            self.phone_check,
         ):
             checkbox.toggled.connect(self._on_option_toggled)
         for radio in (
@@ -1502,6 +1511,7 @@ class ImageProcessDialog(QDialog):
                 self.grayscale_check,
                 self.bw_check,
                 self.dpi_check,
+                self.phone_check,
             )
         )
 
@@ -1611,6 +1621,7 @@ class ImageProcessDialog(QDialog):
             contrast=contrast,
             grayscale=self.grayscale_check.isChecked(),
             bw=self.bw_check.isChecked(),
+            phone_optimize=self.phone_check.isChecked(),
             dpi=dpi,
         )
 

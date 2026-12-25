@@ -315,3 +315,152 @@ def test_gui_data_modules_import_without_loading_qt():
     )
     completed = _run(code)
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+# --- T-GUI-19: phone-photo optimisation isolation guards -----------------------
+
+
+def test_phoneops_test_module_does_not_import_qt_or_gui():
+    path = ROOT / "tests" / "test_phoneops.py"
+    roots = _imported_roots(path)
+    assert not (roots & QT_ROOTS)
+    text = path.read_text(encoding="utf-8")
+    assert "imgconv.gui" not in text
+    assert "PySide" not in text
+
+
+def test_cli_sources_never_reference_phone_optimization():
+    markers = (
+        "phone_optimize",
+        "phoneops",
+        "--phone-optimize",
+        "PhoneStep",
+        "apply_phone_pipeline",
+        "phone_step_detail",
+    )
+    offenders = []
+    for path in sorted((ROOT / "src" / "imgconv" / "cli").glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for marker in markers:
+            if marker in text:
+                offenders.append(f"{path.relative_to(ROOT)}: {marker}")
+    assert offenders == []
+
+
+def _non_lazy_import_roots(path: Path, roots: set[str]) -> list[str]:
+    """Imports of ``roots`` outside functions and outside ``TYPE_CHECKING``."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    bad: list[str] = []
+
+    def _visit(node: ast.AST, inside_function: bool, type_checking: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inside_function = True
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            type_checking = True
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in roots and not inside_function and not type_checking:
+                    bad.append(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in roots and not inside_function and not type_checking:
+                bad.append(node.module)
+        for child in ast.iter_child_nodes(node):
+            _visit(child, inside_function, type_checking)
+
+    _visit(tree, False, False)
+    return bad
+
+
+def test_phoneops_core_imports_opencv_numpy_lazily_and_never_qt():
+    path = ROOT / "src" / "imgconv" / "core" / "phoneops.py"
+    text = path.read_text(encoding="utf-8")
+    assert "cv2" in text
+    contexts = _import_contexts(path, {"cv2"})
+    assert contexts, "expected lazy cv2 imports inside functions"
+    assert all(inside_function for _name, inside_function in contexts)
+    assert _non_lazy_import_roots(path, {"cv2", "numpy"}) == []
+    roots = _imported_roots(path)
+    assert not (roots & QT_ROOTS)
+    assert "PySide" not in text
+
+
+def test_cli_help_and_unknown_phone_option_are_unchanged(tmp_path: Path):
+    src = tmp_path / "sample.png"
+    Image.new("RGB", (8, 6), (12, 34, 56)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    code = (
+        "import contextlib, io\n"
+        "from imgconv.cli.main import main\n"
+        "help_buf = io.StringIO()\n"
+        "with contextlib.redirect_stdout(help_buf):\n"
+        "    assert main(['--help']) == 0\n"
+        "help_text = help_buf.getvalue()\n"
+        "assert '--phone-optimize' not in help_text\n"
+        "assert 'phone' not in help_text.lower()\n"
+        "assert '手机' not in help_text\n"
+        "err = io.StringIO()\n"
+        "with contextlib.redirect_stderr(err):\n"
+        f"    rc = main(['-i', {str(src)!r}, '-o', {str(out_dir)!r}, '-f', 'png', "
+        "'--phone-optimize'])\n"
+        "assert rc == 2, rc\n"
+        "assert 'unrecognized arguments' in err.getvalue()\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert list(out_dir.iterdir()) == []
+
+
+def test_cli_convert_never_runs_phone_pipeline_even_with_scan_flags(tmp_path: Path):
+    src = tmp_path / "doc.png"
+    Image.new("RGB", (64, 48), (220, 220, 220)).save(src, format="PNG")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    code = (
+        "import pathlib, sys\n"
+        "from imgconv.cli.main import main\n"
+        "from imgconv.core import converter, phoneops\n"
+        "calls = []\n"
+        "original = phoneops.apply_phone_pipeline\n"
+        "def spy(img):\n"
+        "    calls.append(img.size)\n"
+        "    return original(img)\n"
+        "phoneops.apply_phone_pipeline = spy\n"
+        "assert converter.ConvertOptions().phone_optimize is False\n"
+        f"rc = main(['-i', {str(src)!r}, '-o', {str(out_dir)!r}, '-f', 'png', '--force', "
+        "'--perspective', '--orient', 'auto', '--deskew', '--trim', "
+        "'--brightness', '10', '--contrast', '10', '--grayscale', '--bw', '--dpi', '300'])\n"
+        "assert rc == 0, rc\n"
+        "assert calls == [], calls\n"
+        "import imgconv.core.converter as conv\n"
+        "assert conv.ConvertOptions().phone_optimize is False\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert sorted(path.name for path in out_dir.iterdir()) == ["doc.png"]
+
+
+def test_cli_phone_option_never_sets_convert_options_in_process(tmp_path: Path):
+    src = tmp_path / "doc.png"
+    Image.new("RGB", (64, 48), (220, 220, 220)).save(src, format="PNG")
+    code = (
+        "import contextlib, io\n"
+        "from imgconv.cli.main import main\n"
+        "from imgconv.core import converter\n"
+        "seen = []\n"
+        "original = converter.apply_scan_pipeline\n"
+        "def spy(image, opts):\n"
+        "    seen.append(opts.phone_optimize)\n"
+        "    return original(image, opts)\n"
+        "converter.apply_scan_pipeline = spy\n"
+        f"rc = main(['-i', {str(src)!r}, '-o', {str(tmp_path / 'out')!r}, '-f', 'png', "
+        "'--force', '--trim', '--grayscale'])\n"
+        "assert rc == 0, rc\n"
+        "assert seen == [False], seen\n"
+    )
+    completed = _run(code)
+    assert completed.returncode == 0, completed.stdout + completed.stderr

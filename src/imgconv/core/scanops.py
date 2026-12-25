@@ -1,9 +1,11 @@
 """Scan-image preprocessing pipeline (T-024, ARCHITECTURE.md section 3 step 4 / section 4).
 
-Six fixed steps in ADR-19 order, never reordered::
+Seven fixed steps in ADR-19 order, never reordered (v1.18 FR-31/ADR-41 adds
+the phone-photo optimisation between trimming and tone)::
 
     (1) correct_perspective -> (2) rotate_orientation -> (3) deskew_image
-    -> (4) trim_borders -> (5) adjust_tone -> (6) to_grayscale / to_bw
+    -> (4) trim_borders -> (5) phone photo optimisation (phoneops)
+    -> (6) adjust_tone -> (7) to_grayscale / to_bw
 
 Every step is opt-in through :class:`ConvertOptions`; disabled steps are
 never invoked (zero overhead, ARCHITECTURE.md section 3).  Detection
@@ -39,6 +41,7 @@ from typing import TYPE_CHECKING, Literal
 
 from PIL import Image
 
+from imgconv.core import phoneops
 from imgconv.core.errors import OcrError
 from imgconv.core.ocrops import get_ocr_engine
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha
@@ -120,12 +123,13 @@ class ScanStep:
 
 
 def scan_enabled(opts: ConvertOptions) -> bool:
-    """True when any FR-15 switch is enabled (steps are then recorded)."""
+    """True when any FR-15/FR-31 switch is enabled (steps are then recorded)."""
     return bool(
         opts.perspective
         or opts.orient is not None
         or opts.deskew
         or opts.trim
+        or opts.phone_optimize
         or opts.brightness is not None
         or opts.contrast is not None
         or opts.grayscale
@@ -553,7 +557,24 @@ def trim_borders(img: Image.Image) -> tuple[Image.Image, ScanStep]:
     return out, ScanStep("trim", "applied", detail)
 
 
-# --- (5) tone (brightness / contrast) ------------------------------------------------
+# --- (5) phone-photo optimisation (FR-31, ADR-41) -----------------------------------
+
+
+def _merge_phone_step(steps: list[phoneops.PhoneStep]) -> ScanStep:
+    """Fold the seven phone sub-steps into one ``ScanStep(name="phone")``.
+
+    Any ``detect-failed`` sub-step makes the whole step ``detect-failed`` so
+    the GUI maps the item to "degraded" (never failed, exit code untouched);
+    otherwise ``applied`` -- an unavailable character-height estimate only
+    makes the line-height sub-step a ``no-op`` and stays ``applied``.  The
+    detail names the failed / no-op sub-steps and reasons.
+    """
+    degraded = any(step.status == "detect-failed" for step in steps)
+    status: StepStatus = "detect-failed" if degraded else "applied"
+    return ScanStep("phone", status, phoneops.phone_step_detail(steps))
+
+
+# --- (6) tone (brightness / contrast) ------------------------------------------------
 
 
 def _clip_u8(arr: np.ndarray) -> np.ndarray:
@@ -629,7 +650,7 @@ def _tone_part(
 def adjust_tone(
     img: Image.Image, brightness: int | str, contrast: int | str
 ) -> tuple[Image.Image, ScanStep]:
-    """(5) Brightness / contrast, per knob auto or manual (FR-15, AC-28).
+    """(6) Brightness / contrast, per knob auto or manual (FR-15, AC-28).
 
     ``"auto"`` fixes only what the histogram flags as abnormal (dark /
     overexposed / low-contrast), conservatively, and is a strict no-op --
@@ -647,11 +668,11 @@ def adjust_tone(
     return out, ScanStep("tone", "applied", f"{detail_b};{detail_c}")
 
 
-# --- (6) grayscale / black & white ---------------------------------------------------
+# --- (7) grayscale / black & white ---------------------------------------------------
 
 
 def to_grayscale(img: Image.Image) -> Image.Image:
-    """(6a) 8-bit grayscale; alpha-carrying input becomes LA (alpha kept)."""
+    """(7a) 8-bit grayscale; alpha-carrying input becomes LA (alpha kept)."""
     if img.mode in ("L", "La"):
         return img
     if img.mode in ALPHA_MODES:
@@ -660,7 +681,7 @@ def to_grayscale(img: Image.Image) -> Image.Image:
 
 
 def to_bw(img: Image.Image) -> Image.Image:
-    """(6b) 1-bit black & white through an automatic (Otsu) threshold.
+    """(7b) 1-bit black & white through an automatic (Otsu) threshold.
 
     1-bit images cannot carry alpha, so alpha sources are composited onto
     white first (transparent areas read as paper, not ink).
@@ -687,18 +708,26 @@ def to_bw(img: Image.Image) -> Image.Image:
 def apply_scan_pipeline(
     img: Image.Image, opts: ConvertOptions
 ) -> tuple[Image.Image, list[ScanStep]]:
-    """Run the six fixed steps in ADR-19 order (section 3 step 4, FR-15).
+    """Run the fixed steps in ADR-19/ADR-41 order (section 3 step 4, FR-15/FR-31).
 
-    Disabled steps are recorded as ``skipped`` without being invoked (zero
-    overhead); detection failures degrade to ``detect-failed`` / ``no-op``
-    and never raise (ADR-19).  After any *geometric* correction
-    (perspective / orientation / deskew) the EXIF Orientation tag is reset
-    to 1 so no viewer re-rotates the pixels.  The sixth step honours the
+    Order: perspective -> orientation -> deskew -> trim -> phone -> tone ->
+    grayscale/bw (ADR-41 inserts the phone-photo optimisation between the
+    geometric steps and tone).  Disabled FR-15 steps are recorded as
+    ``skipped`` without being invoked (zero overhead); detection failures
+    degrade to ``detect-failed`` / ``no-op`` and never raise (ADR-19).  After
+    any *geometric* correction (perspective / orientation / deskew) the EXIF
+    Orientation tag is reset to 1 so no viewer re-rotates the pixels.  Only
+    when ``opts.phone_optimize`` is set does the phone pipeline run in the
+    grayscale domain (alpha composited on white, ``L`` output) and its seven
+    sub-steps are merged into one ``ScanStep(name="phone")``; the phone step
+    is omitted otherwise so the CLI FR-15 report keeps its six steps.  Later
+    tone/colour steps accept the ``L`` input.  The last step honours the
     ``--bw`` over ``--grayscale`` precedence (PRD 4.2).
 
-    Returns ``(image, steps)`` with the six steps in execution order; an
-    empty list means no switch was enabled at all -- the caller then
-    records nothing (``FileRecord.steps is None``).
+    Returns ``(image, steps)`` in execution order (six FR-15 steps, or seven
+    with ``phone`` when ``opts.phone_optimize``); an empty list means no
+    switch was enabled at all -- the caller then records nothing
+    (``FileRecord.steps is None``).
     """
     if not scan_enabled(opts):
         return img, []
@@ -739,6 +768,15 @@ def apply_scan_pipeline(
     else:
         step = ScanStep("trim", "skipped")
     steps.append(step)
+
+    if opts.phone_optimize:
+        try:
+            img, phone_steps = phoneops.apply_phone_pipeline(img)
+        except Exception as exc:  # noqa: BLE001 - phone pipeline never raises
+            step = ScanStep("phone", "detect-failed", f"手机照片优化失败: {exc}")
+        else:
+            step = _merge_phone_step(phone_steps)
+        steps.append(step)
 
     if opts.brightness is not None or opts.contrast is not None:
         img, step = adjust_tone(

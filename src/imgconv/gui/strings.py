@@ -83,6 +83,7 @@ STRINGS: dict[str, str] = {
     "dialog.process.opt.grayscale": "灰度",
     "dialog.process.opt.bw": "黑白",
     "dialog.process.opt.bw_hint": "灰度与黑白同选时以黑白为准",
+    "dialog.process.opt.phone": "手机照片优化",
     "dialog.process.opt.dpi": "指定 DPI",
     "dialog.process.opt.dpi_hint": "1-2400,常用:100/150/200/300/600",
     "dialog.process.opt.dpi_common": "常用档:",

@@ -215,9 +215,12 @@ def test_process_dialog_is_non_modal_panel_with_defaults(dialog):
         dialog.grayscale_check,
         dialog.bw_check,
         dialog.dpi_check,
+        dialog.phone_check,
     )
     assert all(not checkbox.isChecked() for checkbox in checkboxes)
     assert all(checkbox.isEnabled() for checkbox in checkboxes)
+    assert dialog.phone_check.text() == strings.STRINGS["dialog.process.opt.phone"]
+    assert dialog.phone_check.objectName() == "processPhoneCheck"
     assert dialog.build_params() == ProcessParams()
 
     # Rotation is four exclusive radios, not a dropdown.
@@ -468,7 +471,7 @@ def test_process_dialog_tone_validation_style_restore_and_no_op_hint(dialog):
     assert dialog.execute_button.isEnabled() is False
 
 
-def test_process_dialog_build_params_maps_eight_groups_and_emits_snapshot(dialog):
+def test_process_dialog_build_params_maps_nine_groups_and_emits_snapshot(dialog):
     emitted: list[ProcessParams] = []
     dialog.execute_requested.connect(emitted.append)
 
@@ -538,6 +541,12 @@ def test_process_dialog_build_params_maps_eight_groups_and_emits_snapshot(dialog
     assert opts_from_params(emitted[-1]).dpi == 600
     dialog.dpi_check.setChecked(False)
 
+    dialog.phone_check.setChecked(True)
+    dialog.execute_button.click()
+    assert emitted[-1] == ProcessParams(phone_optimize=True)
+    assert opts_from_params(emitted[-1]).phone_optimize is True
+    dialog.phone_check.setChecked(False)
+
     # All options at once map 1:1 onto core ConvertOptions.
     dialog.perspective_check.setChecked(True)
     dialog.rotate_check.setChecked(True)
@@ -552,6 +561,7 @@ def test_process_dialog_build_params_maps_eight_groups_and_emits_snapshot(dialog
     dialog.grayscale_check.setChecked(True)
     dialog.bw_check.setChecked(True)
     dialog.dpi_chips[600].click()
+    dialog.phone_check.setChecked(True)
     dialog.execute_button.click()
     combined = emitted[-1]
     assert combined == ProcessParams(
@@ -564,6 +574,7 @@ def test_process_dialog_build_params_maps_eight_groups_and_emits_snapshot(dialog
         grayscale=True,
         bw=True,
         dpi=600,
+        phone_optimize=True,
     )
     opts = opts_from_params(combined)
     assert (
@@ -576,7 +587,8 @@ def test_process_dialog_build_params_maps_eight_groups_and_emits_snapshot(dialog
         opts.grayscale,
         opts.bw,
         opts.dpi,
-    ) == (True, "270", True, True, 25, "auto", True, True, 600)
+        opts.phone_optimize,
+    ) == (True, "270", True, True, 25, "auto", True, True, 600, True)
 
     # Emitted params are snapshots unaffected by later dialog edits.
     dialog.perspective_check.setChecked(False)
@@ -1018,6 +1030,10 @@ def test_process_task_pixels_match_core_and_cli_for_same_options(
         ProcessParams(grayscale=True),
         ProcessParams(bw=True),
         ProcessParams(dpi=600),
+        ProcessParams(phone_optimize=True),
+        ProcessParams(phone_optimize=True, grayscale=True),
+        ProcessParams(phone_optimize=True, bw=True),
+        ProcessParams(phone_optimize=True, dpi=300),
         ProcessParams(
             perspective=True,
             orient="180",
@@ -1028,6 +1044,7 @@ def test_process_task_pixels_match_core_and_cli_for_same_options(
             grayscale=True,
             bw=True,
             dpi=300,
+            phone_optimize=True,
         ),
     ]
     seen_opts: list[converter.ConvertOptions] = []
