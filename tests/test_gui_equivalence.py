@@ -32,7 +32,7 @@ from PIL import Image, ImageDraw
 from PySide6.QtGui import QImage
 
 from imgconv.cli.main import main as cli_main
-from imgconv.core import batch, converter, docxops, guiops, scanops
+from imgconv.core import batch, converter, docxops, guiops, phoneops, scanops
 from imgconv.core.ocrops import TextBox
 from imgconv.core.preprocess import ALPHA_MODES, flatten_alpha, normalize_color_mode
 from imgconv.gui import workers
@@ -83,19 +83,32 @@ _ALLOWED_PIL_FILES = {"workers.py", "thumbnails.py"}
 #: their bodies are covered by the spy assertions below.
 _FORBIDDEN_GUI_DEFINITIONS = {
     "add_invisible_text_layer",
+    "apply_phone_pipeline",
     "apply_scan_pipeline",
+    "blur_score",
     "detect_tables",
+    "estimate_char_height",
     "export_docx_item",
     "export_merged_docx",
     "get_ocr_engine",
     "merge_pdf",
     "merge_pdf_pages",
+    "phone_step_detail",
     "rasterize_svg",
     "resolve_ocr_model_dir",
     "run_ocr",
     "save_image",
     "save_pdf",
     "save_svg_container",
+    "sharpen_amount",
+    "unsharp_mask",
+    "_denoise",
+    "_flatten_illumination",
+    "_normalize_line_height",
+    "_page_locate",
+    "_remove_background",
+    "_remove_bleed_through",
+    "_sharpen",
 }
 
 _OBJ_RE = re.compile(rb"(?m)^(\d+)\s+(\d+)\s+obj\b(.*?)endobj\b", re.DOTALL)
@@ -526,6 +539,29 @@ def test_gui_modules_use_only_public_core_interfaces_and_no_reimplementation():
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 if node.name in _FORBIDDEN_GUI_DEFINITIONS:
                     offenders.append(f"{relative}: def {node.name}")
+    assert offenders == []
+
+
+def test_gui_sources_never_reference_phoneops_or_opencv_algorithms():
+    markers = (
+        "phoneops",
+        "apply_phone_pipeline",
+        "estimate_char_height",
+        "blur_score",
+        "sharpen_amount",
+        "unsharp_mask",
+        "phone_step_detail",
+        "cv2",
+        "opencv",
+        "numpy",
+        "np.",
+    )
+    offenders: list[str] = []
+    for path in sorted(_GUI_DIR.glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for marker in markers:
+            if marker in text:
+                offenders.append(f"{path.relative_to(_ROOT).as_posix()}: {marker}")
     assert offenders == []
 
 
@@ -1210,3 +1246,143 @@ def test_gui_word_merged_export_matches_core_and_spies_docxops_order(
     core_snapshot = _docx_snapshot(core_docx)
     assert gui_snapshot == core_snapshot
     assert len(gui_snapshot[3]) == 2
+
+
+# --- phone-photo optimisation equivalence (T-GUI-19; FR-31/AC-47) -----------
+
+
+def test_gui_phone_process_task_spies_core_pipeline_and_matches_core(
+    tmp_path, monkeypatch, make_phone_document_photo
+):
+    src = make_phone_document_photo()
+    params = ProcessParams(phone_optimize=True)
+    expected_opts = opts_from_params(params)
+    assert expected_opts.phone_optimize is True
+    assert workers.export_options_from_params(params).phone_optimize is True
+
+    prepare_calls: list[tuple[Path, converter.ConvertOptions]] = []
+    original_prepare = converter.prepare_page
+
+    def spy_prepare(path, opts):
+        prepare_calls.append((Path(path), opts))
+        return original_prepare(path, opts)
+
+    phone_calls: list[tuple[str, tuple[int, int], str, tuple[int, int]]] = []
+    original_phone = phoneops.apply_phone_pipeline
+
+    def spy_phone(img):
+        out, steps = original_phone(img)
+        phone_calls.append((img.mode, img.size, out.mode, out.size))
+        return out, steps
+
+    monkeypatch.setattr(converter, "prepare_page", spy_prepare)
+    monkeypatch.setattr(phoneops, "apply_phone_pipeline", spy_phone)
+
+    target = ProcessTarget("uid-phone", 0, src, src.name)
+    task = ProcessTask([target], params, dpr=1.0, max_edge=4000)
+    results = []
+    task.signals.item_done.connect(lambda _uid, _rev, payload: results.append(payload))
+    task.run()
+
+    assert len(results) == 1
+    result = results[0]
+    assert result.status is ItemStatus.PROCESSED
+    assert prepare_calls == [(src, expected_opts)]
+    assert phone_calls == [("RGB", (360, 460), "L", (240, 360))]
+
+    expected_bytes, width, height = _prepared_rgb_bytes(src, expected_opts)
+    assert (width, height) == (240, 360)
+    assert result.image is not None and not result.image.isNull()
+    assert (result.image.width(), result.image.height()) == (width, height)
+    assert _qimage_rgb_bytes(result.image) == expected_bytes
+
+
+def test_gui_phone_png_export_matches_core_without_cli_support(
+    qtbot, tmp_path, make_window, monkeypatch, make_phone_document_photo
+):
+    src = make_phone_document_photo()
+    out = tmp_path / "gui_out"
+    params = ProcessParams(phone_optimize=True)
+    expected_opts = workers.export_options_from_params(params)
+    assert expected_opts.phone_optimize is True
+    provider = FakeDialogProvider(output_directory=out)
+    window = make_window(provider)
+    window.image_model.append_items(
+        [_item("uid-phone", src, params=params, status=ItemStatus.PROCESSED, state_rev=1)]
+    )
+    qtbot.waitUntil(lambda: window.image_model.rowCount() == 1, timeout=3000)
+    _wait_thumbnails_idle(qtbot, window)
+
+    convert_calls: list[tuple[Path, Path, str, converter.ConvertOptions]] = []
+    original_convert = converter.convert_one
+
+    def spy_convert(src_path, dst, fmt, opts):
+        convert_calls.append((Path(src_path), Path(dst), fmt, opts))
+        return original_convert(src_path, dst, fmt, opts)
+
+    monkeypatch.setattr(converter, "convert_one", spy_convert)
+
+    window.actions["menu.convert.png"].trigger()
+    _wait_export_done(qtbot, window)
+
+    gui_path = out / "phone_doc_0.png"
+    assert gui_path.is_file()
+    assert convert_calls == [(src, gui_path, "png", expected_opts)]
+    assert convert_calls[0][3].phone_optimize is True
+
+    core_path = tmp_path / "core_out" / "phone_doc_0.png"
+    core_path.parent.mkdir(parents=True, exist_ok=True)
+    record = original_convert(src, core_path, "png", expected_opts)
+    assert record.status == "success", record.reason
+    assert _rgb_bytes(gui_path) == _rgb_bytes(core_path)
+    with Image.open(gui_path) as saved:
+        assert saved.mode == "L" and saved.size == (240, 360)
+
+
+def test_gui_phone_merged_pdf_forwards_phone_option_and_matches_core(
+    qtbot, tmp_path, make_window, monkeypatch, make_phone_document_photo
+):
+    src_a = make_phone_document_photo()
+    src_b = make_phone_document_photo()
+    out = tmp_path / "gui_out"
+    params = ProcessParams(phone_optimize=True)
+    provider = FakeDialogProvider(output_directory=out)
+    window = make_window(provider)
+    window.image_model.append_items(
+        [
+            _item("uid-a", src_a, params=params, status=ItemStatus.PROCESSED, state_rev=1),
+            _item("uid-b", src_b, params=params, status=ItemStatus.PROCESSED, state_rev=1),
+        ]
+    )
+    qtbot.waitUntil(lambda: window.image_model.rowCount() == 2, timeout=3000)
+    _wait_thumbnails_idle(qtbot, window)
+
+    merge_calls: list[tuple[list[tuple[Path, converter.ConvertOptions]], Path]] = []
+    original_merge = guiops.export_merged_pdf
+
+    def spy_merge(items, dst, *, ocr=False, ocr_lang="ch", ocr_model_dir=None):
+        merge_calls.append(([(Path(src), opts) for src, opts in items], Path(dst)))
+        return original_merge(items, dst, ocr=ocr, ocr_lang=ocr_lang, ocr_model_dir=ocr_model_dir)
+
+    monkeypatch.setattr(guiops, "export_merged_pdf", spy_merge)
+
+    window.actions["menu.convert.pdf_merge"].trigger()
+    _wait_export_done(qtbot, window)
+
+    expected_item_opts = workers.export_options_from_params(params)
+    gui_pdf = out / "合并文档.pdf"
+    assert merge_calls == [([(src_a, expected_item_opts), (src_b, expected_item_opts)], gui_pdf)]
+    assert all(opts.phone_optimize is True for _src, opts in merge_calls[0][0])
+    assert gui_pdf.is_file()
+
+    core_pdf = tmp_path / "core_out" / "merged_phone.pdf"
+    core_pdf.parent.mkdir(parents=True, exist_ok=True)
+    merged = original_merge(
+        [(src_a, expected_item_opts), (src_b, expected_item_opts)], core_pdf, ocr=False
+    )
+    assert merged.pages == 2
+    gui_pages = _pdf_page_images(gui_pdf.read_bytes(), 2)
+    core_pages = _pdf_page_images(core_pdf.read_bytes(), 2)
+    for gui_page, core_page in zip(gui_pages, core_pages):
+        assert gui_page.tobytes() == core_page.tobytes()
+        assert gui_page.size == (240, 360)

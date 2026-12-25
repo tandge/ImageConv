@@ -656,6 +656,209 @@ def make_perspective_photo(tmp_path: Path) -> Callable[..., Path]:
     return _make
 
 
+# --- phone-photo optimisation samples (T-GUI-19, FR-31, AC-47; Pillow + numpy) ----
+
+
+def _phone_blend(
+    arr,
+    *,
+    x0: int,
+    y0: int,
+    cols: int,
+    rows: int,
+    bw: int,
+    bh: int,
+    gap_x: int,
+    gap_y: int,
+    ink_ratio: float = 0.12,
+) -> None:
+    """Draw glyph-like solid blocks whose ink scales with the local paper level.
+
+    Multiplicative darkening (ink = local paper * ratio) makes the sample a
+    faithful stand-in for a phone photo under a shadow gradient: after the
+    illumination division the ink/paper contrast must be the same in the
+    highlight and the shadow regions.
+    """
+    for row in range(rows):
+        for col in range(cols):
+            x = x0 + col * (bw + gap_x)
+            y = y0 + row * (bh + gap_y)
+            paper = arr[y, x]
+            value = max(1, int(round(float(paper) * ink_ratio)))
+            arr[y : y + bh, x : x + bw] = value
+
+
+def _phone_page_array(
+    width: int,
+    height: int,
+    *,
+    bw: int = 14,
+    bh: int = 28,
+    cols: int = 5,
+    rows: int = 6,
+    gap_x: int = 16,
+    gap_y: int = 16,
+    x0: int = 20,
+    y0: int = 20,
+    paper: int = 248,
+) -> object:
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    arr = np.full((height, width), paper, dtype=np.uint8)
+    _phone_blend(arr, x0=x0, y0=y0, cols=cols, rows=rows, bw=bw, bh=bh, gap_x=gap_x, gap_y=gap_y)
+    return arr
+
+
+def _phone_document_array() -> object:
+    """Page on a dark desk, vertical shadow gradient, faint reverse bleed-through."""
+    import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+    canvas_w, canvas_h = 360, 460
+    arr = np.full((canvas_h, canvas_w), 35, dtype=np.uint8)
+    page_w, page_h = 240, 360
+    x0, y0 = 60, 50
+    paper_column = np.linspace(245, 155, page_h).round().astype(np.uint8)
+    page = np.tile(paper_column[:, None], (1, page_w))
+    _phone_blend(page, x0=20, y0=25, cols=4, rows=7, bw=14, bh=28, gap_x=22, gap_y=18)
+    # Reverse-side bleed-through: low contrast copies (ink depth ~0.68) placed
+    # clear of the body blocks so they stay separate connected components.
+    for row in range(5):
+        bx = 180
+        by = 40 + row * 62
+        value = int(round(float(page[by, bx]) * 0.68))
+        page[by : by + 22, bx : bx + 18] = value
+    arr[y0 : y0 + page_h, x0 : x0 + page_w] = page
+    return arr
+
+
+@pytest.fixture
+def make_phone_document_photo(tmp_path: Path) -> Callable[..., Path]:
+    """Phone document photo: dark desk, shadow gradient, faint bleed-through."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        arr = _phone_document_array()
+        path = tmp_path / f"phone_doc_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_crisp_page(tmp_path: Path) -> Callable[..., Path]:
+    """Crisp full-frame document page with 28px-tall blocks (24..40px band)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        arr = _phone_page_array(240, 300)
+        path = tmp_path / f"phone_crisp_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_no_boundary(tmp_path: Path) -> Callable[..., Path]:
+    """Smooth shadow gradient with no page boundary (page locate fails)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+        row = np.linspace(110, 170, 360).round().astype(np.uint8)
+        arr = np.tile(row, (460, 1))
+        path = tmp_path / f"phone_noboundary_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_blank(tmp_path: Path) -> Callable[..., Path]:
+    """Uniform blank white page (no text, no boundary, line height no-op)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+        path = tmp_path / f"phone_blank_{next(counter)}.png"
+        Image.fromarray(np.full((180, 240), 255, dtype=np.uint8)).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_defocused(tmp_path: Path) -> Callable[..., Path]:
+    """Severely defocused page: Gaussian-blurred until blur_score < 30."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        from PIL import ImageFilter
+
+        arr = _phone_page_array(240, 300, bw=20, bh=34, cols=4, rows=5, gap_x=20, gap_y=18)
+        blurred = Image.fromarray(arr).filter(ImageFilter.GaussianBlur(8))
+        path = tmp_path / f"phone_defocus_{next(counter)}.png"
+        blurred.save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_salt_pepper(tmp_path: Path) -> Callable[..., Path]:
+    """Crisp page with deterministic salt & pepper noise (>=1% candidates)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        import numpy as np  # deferred: keeps HEIC encode tests free of a resident numpy
+
+        rng = np.random.default_rng(9819 + seed)
+        arr = _phone_page_array(240, 300).copy()
+        mask = rng.random(arr.shape) < 0.04
+        salt = rng.random(arr.shape) < 0.5
+        arr[mask & salt] = 255
+        arr[mask & ~salt] = 0
+        path = tmp_path / f"phone_saltpepper_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_small_text(tmp_path: Path) -> Callable[..., Path]:
+    """Small-text page (12px glyphs -> bilateral denoise + upscale to 32px)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        arr = _phone_page_array(240, 300, bw=6, bh=12, cols=10, rows=12, gap_x=8, gap_y=10)
+        path = tmp_path / f"phone_small_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
+@pytest.fixture
+def make_phone_large_text(tmp_path: Path) -> Callable[..., Path]:
+    """High-resolution large-text page (52px glyphs -> NLM + shrink to 32px)."""
+    counter = iter(range(1000))
+
+    def _make(seed: int = 0) -> Path:
+        arr = _phone_page_array(
+            800, 600, bw=40, bh=52, cols=4, rows=3, gap_x=40, gap_y=30, x0=40, y0=40
+        )
+        path = tmp_path / f"phone_large_{next(counter)}.png"
+        Image.fromarray(arr).save(path, format="PNG")
+        return path
+
+    return _make
+
+
 # --- OCR double-layer PDF samples (T-028, FR-16, AC-30/31; runtime only) ----------
 
 

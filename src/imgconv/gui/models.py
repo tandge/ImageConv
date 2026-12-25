@@ -56,7 +56,12 @@ class ItemStatus(str, Enum):
 
 @dataclass
 class ProcessParams:
-    """The eight FR-15/23 processing switches (maps 1:1 to ConvertOptions)."""
+    """The FR-15/23/31 processing switches (maps 1:1 to ConvertOptions).
+
+    ``phone_optimize`` (T-GUI-19, FR-31/ADR-41) enables the phone-photo
+    optimisation sub-pipeline; it is the ninth processing-panel group and
+    is only exposed by the GUI (the CLI never sets it).
+    """
 
     perspective: bool = False
     orient: str | None = None
@@ -66,6 +71,7 @@ class ProcessParams:
     contrast: int | str | None = None
     grayscale: bool = False
     bw: bool = False
+    phone_optimize: bool = False
     dpi: int | None = None
 
     def copy(self) -> ProcessParams:
@@ -73,7 +79,7 @@ class ProcessParams:
         return replace(self)
 
     def any_enabled(self) -> bool:
-        """True when at least one of the eight FR-23 switches is enabled."""
+        """True when at least one of the FR-23/FR-31 switches is enabled."""
         return bool(
             self.perspective
             or self.orient is not None
@@ -83,6 +89,7 @@ class ProcessParams:
             or self.contrast is not None
             or self.grayscale
             or self.bw
+            or self.phone_optimize
             or self.dpi is not None
         )
 
@@ -121,7 +128,7 @@ def opts_from_params(params: ProcessParams | None) -> ConvertOptions:
     """Map GUI :class:`ProcessParams` onto core :class:`ConvertOptions` (FR-23).
 
     ``None`` (source view) yields default options so the thumbnail pipeline can
-    call ``decode_image(path, ConvertOptions())``; the eight FR-15/23 switches
+    call ``decode_image(path, ConvertOptions())``; the FR-15/23/31 switches
     map 1:1 to the same-named ``ConvertOptions`` fields (ARCHITECTURE §10.6).
     """
     if params is None:
@@ -135,6 +142,7 @@ def opts_from_params(params: ProcessParams | None) -> ConvertOptions:
         contrast=params.contrast,
         grayscale=bool(params.grayscale),
         bw=bool(params.bw),
+        phone_optimize=bool(params.phone_optimize),
         dpi=params.dpi,
     )
 
