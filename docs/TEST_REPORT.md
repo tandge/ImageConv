@@ -224,3 +224,21 @@ GUI 100 缩略图(主线程事件耗时;`tests/test_gui_zoom.py::test_hundred_it
 
 **WPS 兼容性验证状态**
 - 当前验证机未找到 WPS 可执行文件(仅存在 `AppData/Local/Kingsoft/{kaccclear,kvip}`,无 `wps.exe`),因此 WPS 真实打开与"无损坏/修复警告"尚未在本机人工验证,记为待 QA 在装有 WPS 的环境补验;产物结构门禁(合法 OOXML/zip、无图片嵌入、原生表格/段落)已由上述自动化前后校验覆盖。
+
+## 12. T-GUI-16 补充记录:M8 依赖预审与门禁备案(FR-29/FR-30;ADR-38~ADR-40)
+| 项目 | 内容 |
+| --- | --- |
+| 日期 | 2026-12-24 |
+| 分支/任务 | `feat/T-GUI-16-deps` / T-GUI-16(Issue #79,仅依赖/文档变更) |
+| 依赖约束 | `pyproject.toml` 运行时依赖:`pypdfium2>=5.12,<6.0`、`python-docx>=1.2,<2.0`(无 `*` 宽松约束;两行已随前置 T-GUI-14/T-GUI-15 合入 `main`,本任务核对无重复/无偏移) |
+
+**三平台 wheel 可用性预审(PyPI JSON,2026-12-24 实测)**
+- `pypdfium2 5.16.0`:`requires_python >=3.6`,`requires_dist=None`;22 个 `py3-none-*` ABI 无关 wheel,覆盖 `win_amd64/win32/win_arm64`、`macosx_13_0_arm64/x86_64`、`manylinux_2_17 x86_64/aarch64`、`musllinux_1_2 *` 等;5.12+ 要求 macOS 13.0+ floor(`macos-latest` 满足);许可 `BSD-3-Clause, Apache-2.0`;本机安装 5.16.0 包含 `pypdfium2`、`pypdfium2_raw`、`pypdfium2_cfg`、`pypdfium2_cli` 与 `version.json`。
+- `python-docx 1.2.0`:唯一 wheel `python_docx-1.2.0-py3-none-any.whl`,`requires_python>=3.9`,MIT;`Requires-Dist: lxml>=3.1.0, typing_extensions>=4.9.0`;wheel 含 `docx/templates/default.docx`。
+- 传递依赖(不入白名单,由 9 矩阵门禁实证):`lxml 6.2.1`(163 wheels)具备 `cp310/cp311/cp312` × `win_amd64/win32/win_arm64`、`macosx universal2/x86_64`、`manylinux/musllinux x86_64/aarch64` wheel;`typing_extensions 4.16.0` 为 `py3-none-any` 单 wheel。
+- 否决替代:PyMuPDF(最新版 `requires_python>=3.11` 不兼容 Python 3.10、AGPL/商业双许可、重传递依赖);禁止 paddle 等替代实现。
+
+**本地无回归与隔离验证**
+- `import imgconv` 与 `import imgconv.cli.main` 子进程检查 `sys.modules` 无 `pypdfium2`/`pypdfium2_raw`/`docx`/`lxml`/`typing_extensions`。
+- `tests/test_matrix.py` + `tests/test_matrix_v4.py` + `tests/test_cli.py` + `tests/test_cli_exit_codes.py` + `tests/test_gui_isolation.py`:133 passed;`--help`/CLI 参数域与既有行为未改动。
+- 9 矩阵(ubuntu/windows/macos × Python 3.10/3.11/3.12)全绿与阶段 3 build 冒烟结果以依赖变更 PR checks 为准(不跳过 build)。
