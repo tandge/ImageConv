@@ -507,7 +507,7 @@ def test_word_single_selected_subset_naming_conflicts_notice_and_state(
     assert factory_calls == [("en", models)]
     assert engine.recognize_calls == [(240, 180)]
     assert out.is_dir()
-    assert [path.name for path in out.iterdir()] == ["beta.docx"]
+    assert sorted(path.name for path in out.iterdir()) == ["beta.docx"]
     _assert_clean_package(out / "beta.docx")
     assert _paragraph_texts(out / "beta.docx") == ["Page B Invoice", "中文B"]
     notice = window.notice_bar
@@ -524,7 +524,7 @@ def test_word_single_selected_subset_naming_conflicts_notice_and_state(
     window.actions["menu.ocr.word_single"].trigger()
     _wait_export_done(qtbot, window)
 
-    assert [path.name for path in out.iterdir()] == ["beta.docx", "beta_1.docx"]
+    assert sorted(path.name for path in out.iterdir()) == ["beta.docx", "beta_1.docx"]
     assert _sha256(out / "beta.docx") == first_digest
     assert sanitize_calls == ["beta", "beta"]
     assert conflict_calls == [(out / "beta.docx", False), (out / "beta.docx", False)]
