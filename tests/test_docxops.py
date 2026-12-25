@@ -519,6 +519,55 @@ def test_incomplete_table_rows_degrade_with_warning(tmp_path, monkeypatch, singl
     assert _nonempty_texts(document) == expected
 
 
+def _two_column_boxes() -> list[TextBox]:
+    boxes: list[TextBox] = []
+    for index in range(6):
+        y0 = 20 + index * 14
+        left_width = 140 if index < 5 else 70
+        right_width = 140 if index < 5 else 60
+        boxes.append(_box(f"L{index + 1}", 22 + index % 2, y0, 22 + left_width, y0 + 12))
+        boxes.append(_box(f"R{index + 1}", 190 + index % 2, y0 + 0.5, 190 + right_width, y0 + 12.5))
+    order = (7, 0, 11, 2, 4, 9, 1, 6, 3, 8, 10, 5)
+    return [boxes[index] for index in order]
+
+
+def test_two_column_text_is_emitted_in_reading_order_without_table_or_warning(
+    tmp_path, monkeypatch
+):
+    src = _png(tmp_path, "src/columns.png", (400, 300))
+    engine = FakeEngine(_two_column_boxes())
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "columns.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions())
+
+    assert result.dst == dst
+    assert result.pages == 1
+    assert result.warnings == []
+    assert result.records[0].status == "success"
+    xml = _assert_clean_package(dst)
+    assert b"<w:tbl>" not in xml
+    document = _open_doc(dst)
+    assert document.tables == []
+    assert _nonempty_texts(document) == [
+        "L1",
+        "L2",
+        "L3",
+        "L4",
+        "L5",
+        "L6",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6",
+    ]
+    assert all(
+        paragraph.paragraph_format.left_indent.pt <= 5.0 for paragraph in document.paragraphs
+    )
+
+
 # --- empty OCR result -------------------------------------------------------
 
 
