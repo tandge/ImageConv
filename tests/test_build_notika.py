@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -553,6 +554,44 @@ def test_retry_os_retries_transient_permission_error(monkeypatch):
 
     with pytest.raises(OSError, match="still locked"):
         build_notika._retry_os(always_fails, "a", "b", attempts=2, delay=0)
+
+
+def test_clean_artifacts_removes_readonly_artifact_files(tmp_path):
+    out = tmp_path / "out"
+    pyd = out / "imgconv-gui" / "cv2" / "cv2.pyd"
+    pyd.parent.mkdir(parents=True)
+    pyd.write_bytes(b"old")
+    pyd.chmod(stat.S_IREAD)
+    build_notika.clean_artifacts(out)
+    assert not (out / "imgconv-gui").exists()
+
+
+def test_rmtree_error_handler_clears_readonly_and_retries(tmp_path, monkeypatch):
+    target = tmp_path / "cv2.pyd"
+    target.write_bytes(b"old")
+    target.chmod(stat.S_IREAD)
+    chmods: list[tuple[Path, int]] = []
+    original_chmod = build_notika.os.chmod
+
+    def spy_chmod(path, mode):
+        chmods.append((Path(path), mode))
+        original_chmod(path, mode)
+
+    monkeypatch.setattr(build_notika.os, "chmod", spy_chmod)
+
+    def flaky_unlink(path):
+        if not (Path(path).stat().st_mode & stat.S_IWRITE):
+            raise PermissionError(5, "access denied")
+        Path(path).unlink()
+
+    build_notika._handle_rmtree_error(
+        flaky_unlink,
+        str(target),
+        (PermissionError, PermissionError(5, "access denied"), None),
+    )
+
+    assert not target.exists()
+    assert chmods == [(target, stat.S_IWRITE | stat.S_IREAD)]
 
 
 # --- model leak detection & smoke flow ----------------------------------------

@@ -52,6 +52,7 @@ import importlib.util
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -460,8 +461,12 @@ def _artifact_path(output_dir: Path, name: str) -> Path:
     return target
 
 
+_CLEAN_RETRY_ATTEMPTS = 60
+_CLEAN_RETRY_DELAY = 1.0
+
+
 def _retry_os(func, *args, attempts: int = 5, delay: float = 1.0):
-    """重试被短暂占用的文件操作(Windows 杀毒/索引服务偶发 WinError 32)。"""
+    """重试被短暂占用的文件操作(Windows 杀毒/索引服务偶发 WinError 32/5)。"""
     for attempt in range(1, attempts + 1):
         try:
             return func(*args)
@@ -471,14 +476,47 @@ def _retry_os(func, *args, attempts: int = 5, delay: float = 1.0):
             time.sleep(delay)
 
 
+def _handle_rmtree_error(func, path, exc_info):
+    """Windows 清理: 只读文件先清除只读属性, 再交给上层重试。"""
+    error = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+    if not isinstance(error, PermissionError):
+        raise error
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        raise error
+    func(path)
+
+
+def _rmtree(path: Path) -> None:
+    shutil.rmtree(path, onerror=_handle_rmtree_error)
+
+
+def _unlink_force(path: Path) -> None:
+    try:
+        path.unlink()
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        path.unlink()
+
+
+def _clean_retry(func, *args):
+    return _retry_os(
+        func,
+        *args,
+        attempts=_CLEAN_RETRY_ATTEMPTS,
+        delay=_CLEAN_RETRY_DELAY,
+    )
+
+
 def clean_artifacts(output_dir: Path) -> None:
     """``--clean``: 构建前安全删除旧的 CLI/GUI 产物与 Nuitka 原始 ``*.dist/``。"""
     for name in (*_product_names(), *_all_dist_dir_names()):
         target = _artifact_path(output_dir, name)
         if target.is_symlink() or target.is_file():
-            target.unlink()
+            _clean_retry(_unlink_force, target)
         elif target.is_dir():
-            _retry_os(shutil.rmtree, target)
+            _clean_retry(_rmtree, target)
 
 
 def find_embedded_models(app_dir: Path) -> list[Path]:
@@ -1009,8 +1047,8 @@ def _build_target(
     final_dir = output_dir / product
     if dist_dir is not None and dist_dir.resolve() != final_dir.resolve():
         if final_dir.exists():
-            _retry_os(shutil.rmtree, final_dir)
-        _retry_os(shutil.move, str(dist_dir), str(final_dir))
+            _clean_retry(_rmtree, final_dir)
+        _clean_retry(shutil.move, str(dist_dir), str(final_dir))
     if not final_dir.is_dir():
         raise BuildError(f"Nuitka 未生成预期的产物目录: {final_dir}")
 
