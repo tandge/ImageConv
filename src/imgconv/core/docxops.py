@@ -149,6 +149,10 @@ class _Row:
         return min(box.y0 for box in self.boxes)
 
     @property
+    def max_x(self) -> float:
+        return max(box.x1 for box in self.boxes)
+
+    @property
     def max_y(self) -> float:
         return max(box.y1 for box in self.boxes)
 
@@ -678,9 +682,24 @@ def _row_height_px(row: _Row) -> float:
     return sum(heights) / len(heights)
 
 
-def _font_size_for_row(row: _Row, page: _PagePlan) -> float:
+def _row_box_height_pt(row: _Row, page: _PagePlan) -> float:
     scale = page.height_pt / max(float(page.height_px), 1.0)
-    size = _row_height_px(row) * scale
+    return _row_height_px(row) * scale
+
+
+def _font_size_for_row(row: _Row, page: _PagePlan) -> float:
+    """Estimate a point size from the row box, constrained by text density.
+
+    OCR boxes often include line padding, so box height overstates the glyph
+    em size (a single-line CJK row is commonly ~1.3x its font size).  The
+    row's horizontal extent divided by its rendered width units gives the em
+    size that keeps the text within its original span; take the smaller
+    estimate so lines neither grow taller nor re-wrap outside the layout.
+    """
+    height_size = _row_box_height_pt(row, page)
+    units = _text_width_units(_join_row_text(row))
+    width_size = _x_to_pt(page, row.max_x - row.min_x) / units if units > 0 else height_size
+    size = min(height_size, width_size)
     return min(_FONT_MAX_PT, max(_FONT_MIN_PT, size))
 
 
@@ -722,9 +741,11 @@ def _emit_row(doc: object, row: _Row, page: _PagePlan, prev_bottom_pt: float) ->
     fmt.space_before = Pt(max(0.0, top_pt - prev_bottom_pt))
     fmt.space_after = Pt(0)
     text = _join_row_text(row)
+    font_size = _font_size_for_row(row, page)
     if text:
         run = paragraph.add_run(text)
-        _apply_run_font(run, _font_size_for_row(row, page))
+        _apply_run_font(run, font_size)
+    fmt.line_spacing = Pt(max(font_size, _row_box_height_pt(row, page)))
     return max(prev_bottom_pt, _y_to_pt(page, row.max_y))
 
 
@@ -930,7 +951,7 @@ def _emit_column_row(
     if text:
         run = paragraph.add_run(text)
         _apply_run_font(run, font_size)
-    row_height_pt = _row_height_px(row) * page.height_pt / max(float(page.height_px), 1.0)
+    row_height_pt = _row_box_height_pt(row, page)
     fmt.line_spacing = Pt(max(font_size, row_height_pt))
     return max(prev_bottom_pt, _y_to_pt(page, row.max_y))
 

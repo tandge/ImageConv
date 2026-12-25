@@ -308,6 +308,62 @@ def test_font_sizes_are_clamped_to_6_72pt_and_positions_follow_coordinates(tmp_p
     assert document.sections[0].page_height.pt == pytest.approx(300.0, abs=0.5)
 
 
+def test_ocr_rows_keep_source_line_pitch_beside_image_without_blank_overflow(tmp_path, monkeypatch):
+    # Regression for issue #96: padded OCR boxes (tall sidebar rows) used to
+    # become oversized paragraphs with default single spacing, stretching the
+    # sidebar far past the photo and leaving a large blank area below it.
+    src = _mixed_photo_page(tmp_path, "src/sidebar.png", (50, 180, 210, 340), size=(400, 600))
+    intro = "九寨沟四季景色都十分迷人。春时嫩芽点绿，瀑流轻快：夏来绿荫围湖，莺飞燕舞："
+    sidebar = [
+        _box("侧栏文字甲乙丙", 300, 180 + index * 16, 380, 180 + index * 16 + 14)
+        for index in range(6)
+    ]
+    boxes = [
+        _box(intro, 40, 100, 440, 119),
+        *sidebar,
+        _box("图片下方正文继续", 40, 360, 240, 376),
+    ]
+    engine = FakeEngine(boxes)
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "sidebar.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions(src_dpi=72))
+
+    assert result.dst == dst
+    assert result.pages == 1
+    anchors, media = _package_pictures(dst)
+    assert len(anchors) == 1 and len(media) == 1
+    document = _open_doc(dst)
+    assert _nonempty_texts(document) == [intro, *(["侧栏文字甲乙丙"] * 6), "图片下方正文继续"]
+
+    from docx.enum.text import WD_LINE_SPACING
+
+    intro_paragraph = document.paragraphs[0]
+    # 37 full-width chars across 400pt: density gives ~10.8pt, far below the
+    # padded 19pt box height.
+    assert intro_paragraph.runs[0].font.size.pt == pytest.approx(400.0 / 37.0, abs=0.5)
+    assert intro_paragraph.paragraph_format.line_spacing.pt == pytest.approx(19.0, abs=0.1)
+    assert intro_paragraph.paragraph_format.line_spacing_rule == WD_LINE_SPACING.EXACTLY
+
+    sidebar_paragraphs = document.paragraphs[1:7]
+    for paragraph in sidebar_paragraphs:
+        # 7 chars across 80pt -> ~11.4pt, not the 14pt box height.
+        assert paragraph.runs[0].font.size.pt == pytest.approx(80.0 / 7.0, abs=0.5)
+        assert paragraph.paragraph_format.line_spacing.pt == pytest.approx(14.0, abs=0.1)
+        assert paragraph.paragraph_format.line_spacing_rule == WD_LINE_SPACING.EXACTLY
+
+    first_top = sidebar_paragraphs[0].paragraph_format.space_before.pt
+    advance = first_top
+    for index, paragraph in enumerate(sidebar_paragraphs):
+        if index > 0:
+            advance += paragraph.paragraph_format.space_before.pt
+        advance += paragraph.paragraph_format.line_spacing.pt
+    # Sidebar rows span y=180..274 in the source (6 rows at 16pt pitch), i.e.
+    # 155pt below the intro row; they must stay beside the photo (y=180..340)
+    # instead of stretching below it.
+    assert advance == pytest.approx(155.0, abs=1.0)
+
+
 # --- native tables and graceful fallback ------------------------------------
 
 
