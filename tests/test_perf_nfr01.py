@@ -287,10 +287,25 @@ code = main(sys.argv[1:])
 print("NFR02_RESULT " + json.dumps({"code": code, "peak_bytes": peak_bytes()}))
 """
 
+# On Linux/macOS, a child freshly exec'd from a large parent inherits the
+# parent's mm high-water RSS into its own ``ru_maxrss``, so measuring a
+# direct child of pytest would report pytest's peak (including every earlier
+# test) instead of the conversion's.  A tiny intermediate Python process
+# (post-exec high-water mark is just the interpreter baseline) launches the
+# measured grandchild, which therefore starts from that tiny mark.
+_NFR02_LAUNCHER = r"""
+import subprocess
+import sys
+
+completed = subprocess.run([sys.executable, "-X", "utf8", "-c", sys.argv[1], *sys.argv[2:]])
+raise SystemExit(completed.returncode)
+"""
+
 
 def test_nfr02_single_file_peak_memory_with_ocr_within_500mb(tmp_path):
-    # NFR-02 v1.6: one OCR conversion measured in a fresh child process so
-    # pytest and earlier tests do not contribute to the peak.
+    # NFR-02 v1.6: one OCR conversion measured in a fresh grandchild process
+    # so pytest and earlier tests do not contribute to the peak (see
+    # _NFR02_LAUNCHER for why the extra launcher hop is required).
     model_dir = _local_model_dir()
     src = tmp_path / "a4_ocr.png"
     _a4_grayscale_ocr_page(src)
@@ -314,7 +329,7 @@ def test_nfr02_single_file_peak_memory_with_ocr_within_500mb(tmp_path):
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = src_dir if not existing else src_dir + os.pathsep + existing
     completed = subprocess.run(
-        [sys.executable, "-X", "utf8", "-c", _NFR02_CHILD, *argv],
+        [sys.executable, "-X", "utf8", "-c", _NFR02_LAUNCHER, _NFR02_CHILD, *argv],
         cwd=tmp_path,
         env=env,
         capture_output=True,
