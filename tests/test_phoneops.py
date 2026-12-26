@@ -633,6 +633,39 @@ def test_bleed_through_removes_shallow_components_and_keeps_body(monkeypatch):
     assert np.all(out[0:10, 0:10] == 255)
 
 
+def test_bleed_through_keeps_component_mixing_faint_pixels_with_body_ink():
+    import numpy as np
+
+    arr = np.full((120, 120), 255, dtype=np.uint8)
+    # A small dark stroke directly attached to a large faint halo: at the 235
+    # candidate cut they form one component whose mean depth is < 100.  The
+    # old filter whitened the whole blob (including the stroke); the depth
+    # filter must only touch uniformly shallow components now.
+    arr[50:55, 50:55] = 30  # body ink
+    arr[55:75, 30:70] = 190  # faint halo connected to the ink
+
+    out, step = phoneops._remove_bleed_through(arr)
+
+    assert np.all(out[50:55, 50:55] == 30)
+    assert np.all(out[55:75, 30:70] == 190)
+    assert step.status == "no-op"
+    assert step.detail == "未检出浅色透字"
+
+
+def test_bleed_through_ignores_tiny_shallow_specks():
+    import numpy as np
+
+    arr = np.full((120, 120), 255, dtype=np.uint8)
+    arr[20:50, 20:30] = 30  # body ink keeps an ink reference in the image
+    arr[80:89, 80:89] = 190  # shallow speck, 81 px < minimum component area
+
+    out, step = phoneops._remove_bleed_through(arr)
+
+    assert np.all(out[80:89, 80:89] == 190)
+    assert step.status == "no-op"
+    assert step.detail == "未检出浅色透字"
+
+
 def test_bleed_through_no_op_on_clean_and_inkless_images(make_phone_crisp_page, make_phone_blank):
     import numpy as np
 

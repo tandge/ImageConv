@@ -2,8 +2,9 @@
 
 Covers platform cache paths, offline ``--ocr-model-dir`` validation (never
 touches the network), ``.part`` + SHA-256 atomic downloads, mirror fallback,
-DB post-processing / coordinate mapping / 180 deg cls / CTC decoding / empty
-filtering, det+cls coarse orientation voting (0/90/180/270), CPU thread
+DB post-processing / coordinate mapping / bidirectional orientation
+arbitration / conservative punctuation-width unification / CTC decoding /
+empty filtering, det+cls coarse orientation voting (0/90/180/270), CPU thread
 capping, and the process-wide engine singleton.
 
 Every model/session/HTTP interaction is mocked at runtime; no binaries are
@@ -371,28 +372,91 @@ def test_engine_detects_boxes_in_reading_order_and_maps_original_coords(fake_ort
             assert 0 <= x <= img.width and 0 <= y <= img.height
 
 
-def test_engine_cls_rotates_upside_down_crop_180_before_rec(fake_ort, tmp_path):
+def _single_box_det():
     def _det_output(x: np.ndarray) -> np.ndarray:
         prob = np.zeros((1, 1, x.shape[2], x.shape[3]), dtype=np.float32)
         prob[:, :, 10:30, 10:70] = 0.95
         return prob
 
+    return _det_output
+
+
+def test_engine_arbitrates_orientation_and_keeps_upright_text_despite_cls_flip(fake_ort, tmp_path):
     # High-frequency asymmetric crop so a 180 deg flip changes the tensor.
     ramp = np.broadcast_to(np.arange(80, dtype=np.uint8) * 3, (40, 80))
     img = Image.fromarray(np.repeat(ramp[:, :, None], 3, axis=2))
-    _FakeSession.handlers["det.onnx"] = _det_output
-
-    _FakeSession.handlers["cls.onnx"] = np.array([[0.99, 0.01]], dtype=np.float32)
-    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
-    engine.recognize(img)
-    upright_feed = _session_for(fake_ort, "rec.onnx").feeds[0]
-
+    _FakeSession.handlers["det.onnx"] = _single_box_det()
+    # cls reports upside-down with high confidence, but the upright transcript
+    # is strong and the rotated one is empty -> arbitration keeps upright text.
     _FakeSession.handlers["cls.onnx"] = np.array([[0.01, 0.99]], dtype=np.float32)
-    engine.recognize(img)
-    flipped_feed = _session_for(fake_ort, "rec.onnx").feeds[1]
+    outputs = iter(
+        [
+            _logits_from_indices([1, 2, 3], vocab=8, prob=0.95),
+            _logits_from_indices([0], vocab=8, prob=0.99),
+        ]
+    )
+    _FakeSession.handlers["rec.onnx"] = lambda _tensor: next(outputs)
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
 
-    assert upright_feed.shape == flipped_feed.shape
-    assert np.allclose(flipped_feed[0, :, ::-1, ::-1], upright_feed[0])
+    boxes = engine.recognize(img)
+
+    assert len(boxes) == 1
+    assert boxes[0].text == "Hel"
+    assert boxes[0].score == pytest.approx(0.95)
+    assert len(_session_for(fake_ort, "rec.onnx").feeds) == 2
+
+
+def test_engine_arbitrates_orientation_and_uses_rotated_text_when_better(fake_ort, tmp_path):
+    ramp = np.broadcast_to(np.arange(80, dtype=np.uint8) * 3, (40, 80))
+    img = Image.fromarray(np.repeat(ramp[:, :, None], 3, axis=2))
+    _FakeSession.handlers["det.onnx"] = _single_box_det()
+    # cls reports upright, but only the 180 deg rotated crop yields text.
+    _FakeSession.handlers["cls.onnx"] = np.array([[0.99, 0.01]], dtype=np.float32)
+    outputs = iter(
+        [
+            _logits_from_indices([0], vocab=8, prob=0.99),
+            _logits_from_indices([1, 2, 3], vocab=8, prob=0.95),
+        ]
+    )
+    _FakeSession.handlers["rec.onnx"] = lambda _tensor: next(outputs)
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path)))
+
+    boxes = engine.recognize(img)
+
+    assert len(boxes) == 1
+    assert boxes[0].text == "Hel"
+    assert boxes[0].score == pytest.approx(0.95)
+    feeds = _session_for(fake_ort, "rec.onnx").feeds
+    assert len(feeds) == 2
+    assert np.allclose(feeds[1][0, :, ::-1, ::-1], feeds[0][0])
+
+
+def test_punctuation_width_unification_is_conservative():
+    assert ocrops._unify_punctuation_width("A(1); 2:3? 4!") == "A（1）； 2：3？ 4！"
+    # Chinese sentence punctuation and ASCII comma/period (decimals, numbering,
+    # thousands separators) are deliberately untouched.
+    assert ocrops._unify_punctuation_width("1,000.5。中文，顿号、") == "1,000.5。中文，顿号、"
+    assert ocrops._unify_punctuation_width("3．5．") == "3.5."
+
+
+def test_engine_unifies_punctuation_width_after_recognition(fake_ort, tmp_path):
+    lang_chars = "A\n(\n)\n;\n?\n!\n．\n。\n，\n、\n"
+    ramp = np.broadcast_to(np.arange(80, dtype=np.uint8) * 3, (40, 80))
+    img = Image.fromarray(np.repeat(ramp[:, :, None], 3, axis=2))
+    _FakeSession.handlers["det.onnx"] = _single_box_det()
+    _FakeSession.handlers["cls.onnx"] = np.array([[0.99, 0.01]], dtype=np.float32)
+    outputs = iter(
+        [
+            _logits_from_indices(list(range(1, 11)), vocab=12, prob=0.95),
+            _logits_from_indices([0], vocab=12, prob=0.99),
+        ]
+    )
+    _FakeSession.handlers["rec.onnx"] = lambda _tensor: next(outputs)
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path, lang_chars)))
+
+    boxes = engine.recognize(img)
+
+    assert [box.text for box in boxes] == ["A（）；？！.。，、"]
 
 
 def test_engine_empty_and_low_confidence_return_empty_list(fake_ort, tmp_path):
