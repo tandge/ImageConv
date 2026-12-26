@@ -517,18 +517,30 @@ class OcrEngine:
         winner = int(scores.argmax())
         return winner == 1, float(scores[winner] / total)
 
-    def _correct_orientation(
-        self, crops: list[tuple[tuple[tuple[float, float], ...], np.ndarray]]
-    ) -> list[tuple[tuple[tuple[float, float], ...], np.ndarray]]:
+    @staticmethod
+    def _recognition_quality(text: str, score: float) -> tuple[int, float, float]:
+        """Rank one orientation's recognition result (non-empty, support, score)."""
+        stripped = text.strip()
+        return (0 if not stripped else 1, len(stripped) * score, score)
+
+    def _recognize_best_orientation(self, crop: np.ndarray) -> tuple[str, float]:
+        """Bidirectional arbitration: recognise *crop* upright and rotated 180
+        degrees, keep the higher-quality result.
+
+        The per-crop ``cls`` classifier is only a weak hint -- long/faint lines
+        can be misclassified as upside-down with moderate or high confidence,
+        and rotating a correct crop yields an empty/low-score transcript.  The
+        recognition output itself therefore decides the orientation.
+        """
         import cv2
 
-        fixed = []
-        for points, crop in crops:
-            upside_down, _confidence = self._classify_crop(crop)
-            if upside_down:  # 180 deg upside-down text
-                crop = cv2.rotate(crop, cv2.ROTATE_180)
-            fixed.append((points, crop))
-        return fixed
+        upright_text, upright_score = self._recognize_crop(crop)
+        rotated_text, rotated_score = self._recognize_crop(cv2.rotate(crop, cv2.ROTATE_180))
+        if self._recognition_quality(rotated_text, rotated_score) > self._recognition_quality(
+            upright_text, upright_score
+        ):
+            return rotated_text, rotated_score
+        return upright_text, upright_score
 
     def detect_orientation(self, img: Image.Image) -> OrientationGuess | None:
         """Judge the page's coarse 0/90/180/270 orientation with det + cls.
@@ -615,7 +627,7 @@ class OcrEngine:
         return self._ctc_decode(output)
 
     def recognize(self, img: Image.Image) -> list[TextBox]:
-        """Run det -> cls -> rec on *img* and return filtered ``TextBox`` items.
+        """Run det -> rec (bidirectional orientation arbitration) on *img*.
 
         Empty pages or boxes below the confidence threshold return ``[]``
         (never raise).  Model / ONNX runtime failures raise ``OcrError``.
@@ -636,8 +648,8 @@ class OcrEngine:
             if not crops:
                 return []
             results: list[TextBox] = []
-            for points, crop in self._correct_orientation(crops):
-                text, score = self._recognize_crop(crop)
+            for points, crop in crops:
+                text, score = self._recognize_best_orientation(crop)
                 text = text.strip()
                 if text and score >= _MIN_REC_SCORE:
                     results.append(TextBox(points=points, text=text, score=score))
