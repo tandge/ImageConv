@@ -174,6 +174,9 @@ _ILLUMINATION_EPS = 1.0
 _BLEED_CUT_FLOOR = 235.0
 _BLEED_CUT_CEIL = 250.0
 _BLEED_MIN_DEPTH = 100.0
+#: A genuine bleed-through component must be uniformly shallow (no pixel at
+#: body-ink depth) and large enough to be a ghost glyph/region, not paper noise.
+_BLEED_MIN_COMPONENT_AREA = 100
 #: Character-height estimates: valid connected components.
 _CHAR_MIN_ASPECT = 0.05
 _CHAR_MAX_ASPECT = 10.0
@@ -548,20 +551,28 @@ def _remove_bleed_through(gray: np.ndarray) -> tuple[np.ndarray, PhoneStep]:
     otsu = _otsu(normalised)
     cut = min(_BLEED_CUT_CEIL, max(otsu, _BLEED_CUT_FLOOR))
     candidate = (normalised < cut).astype(np.uint8)
-    # 3) connected-component ink-depth filtering: shallow components are bled
-    #    through from the reverse side and are whitened as a whole.
-    count, labels, _stats, _centroids = cv2.connectedComponentsWithStats(candidate, connectivity=8)
+    # 3) connected-component ink-depth filtering: only components that are
+    #    uniformly shallow (reverse-side bleed-through) are whitened as a
+    #    whole.  A component mixing faint pixels with body ink (halos connect
+    #    them at the 235 candidate cut) is real text -- erasing it would delete
+    #    strokes and fragment lines, so it is left untouched.
+    count, labels, stats, _centroids = cv2.connectedComponentsWithStats(candidate, connectivity=8)
     if count <= 1:
         return gray, PhoneStep("bleed_through", "no-op", "未检出浅色透字")
     flat_labels = labels.ravel()
-    sums = np.bincount(flat_labels, weights=normalised.ravel(), minlength=count)
+    flat_normalised = normalised.ravel()
+    sums = np.bincount(flat_labels, weights=flat_normalised, minlength=count)
     counts = np.bincount(flat_labels, minlength=count)
     means = sums / np.maximum(counts, 1)
     depths = 255.0 - means
-    remove = np.zeros(count, dtype=bool)
-    for label in range(1, count):
-        if depths[label] < _BLEED_MIN_DEPTH:
-            remove[label] = True
+    ink_ceiling = 255.0 - _BLEED_MIN_DEPTH
+    strong_ink = (flat_normalised <= ink_ceiling).astype(np.float32)
+    strong_counts = np.bincount(flat_labels, weights=strong_ink, minlength=count)
+    areas = stats[:, cv2.CC_STAT_AREA]
+    remove = (
+        (depths < _BLEED_MIN_DEPTH) & (strong_counts == 0) & (areas >= _BLEED_MIN_COMPONENT_AREA)
+    )
+    remove[0] = False
     removed = int(remove.sum())
     if removed == 0:
         return gray, PhoneStep("bleed_through", "no-op", "未检出浅色透字")
