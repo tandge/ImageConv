@@ -91,6 +91,37 @@ _REC_MIN_WIDTH = 48
 _REC_MAX_WIDTH = 1280
 _MIN_REC_SCORE = 0.5
 
+#: Conservative OCR punctuation-width unification (post-recognition).  ASCII
+#: brackets/semicolon/colon/question/exclamation are unified to the Chinese
+#: full-width forms and the full-width full stop ``．`` to ASCII ``.`` (used
+#: in numbering/decimals).  Chinese punctuation ``。`` / ``，`` / ``、`` is
+#: deliberately left untouched: its ASCII counterparts carry different
+#: meaning (decimal point, thousands separator, English prose).
+_PUNCT_WIDTH_TRANSLATION = str.maketrans(
+    {
+        "(": "（",
+        ")": "）",
+        ";": "；",
+        ":": "：",
+        "?": "？",
+        "!": "！",
+        "．": ".",
+    }
+)
+
+
+def _unify_punctuation_width(text: str) -> str:
+    """Conservatively unify half-/full-width OCR punctuation to Chinese style.
+
+    Only unambiguous width variants are mapped: ASCII ``() ; : ? !`` become
+    the Chinese full-width forms and the full-width full stop ``．`` becomes
+    ASCII ``.``.  ``。`` / ``，`` / ``、`` and ASCII ``.`` / ``,`` are left
+    unchanged so Chinese sentence punctuation and decimal/thousands/numbering
+    contexts keep their meaning.
+    """
+    return text.translate(_PUNCT_WIDTH_TRANSLATION)
+
+
 #: Process-wide singleton cache: (ocr_lang, resolved_dir) -> OcrEngine.
 _ENGINE_CACHE: dict[tuple[str, Path], OcrEngine] = {}
 
@@ -629,8 +660,10 @@ class OcrEngine:
     def recognize(self, img: Image.Image) -> list[TextBox]:
         """Run det -> rec (bidirectional orientation arbitration) on *img*.
 
-        Empty pages or boxes below the confidence threshold return ``[]``
-        (never raise).  Model / ONNX runtime failures raise ``OcrError``.
+        Recognised text gets one conservative punctuation-width pass before
+        being returned.  Empty pages or boxes below the confidence threshold
+        return ``[]`` (never raise).  Model / ONNX runtime failures raise
+        ``OcrError``.
         """
         import numpy as np
 
@@ -650,7 +683,7 @@ class OcrEngine:
             results: list[TextBox] = []
             for points, crop in crops:
                 text, score = self._recognize_best_orientation(crop)
-                text = text.strip()
+                text = _unify_punctuation_width(text.strip())
                 if text and score >= _MIN_REC_SCORE:
                     results.append(TextBox(points=points, text=text, score=score))
             return results

@@ -3,8 +3,8 @@
 Covers platform cache paths, offline ``--ocr-model-dir`` validation (never
 touches the network), ``.part`` + SHA-256 atomic downloads, mirror fallback,
 DB post-processing / coordinate mapping / bidirectional orientation
-arbitration / CTC decoding / empty
-filtering, det+cls coarse orientation voting (0/90/180/270), CPU thread
+arbitration / conservative punctuation-width unification / CTC decoding /
+empty filtering, det+cls coarse orientation voting (0/90/180/270), CPU thread
 capping, and the process-wide engine singleton.
 
 Every model/session/HTTP interaction is mocked at runtime; no binaries are
@@ -429,6 +429,34 @@ def test_engine_arbitrates_orientation_and_uses_rotated_text_when_better(fake_or
     feeds = _session_for(fake_ort, "rec.onnx").feeds
     assert len(feeds) == 2
     assert np.allclose(feeds[1][0, :, ::-1, ::-1], feeds[0][0])
+
+
+def test_punctuation_width_unification_is_conservative():
+    assert ocrops._unify_punctuation_width("A(1); 2:3? 4!") == "A（1）； 2：3？ 4！"
+    # Chinese sentence punctuation and ASCII comma/period (decimals, numbering,
+    # thousands separators) are deliberately untouched.
+    assert ocrops._unify_punctuation_width("1,000.5。中文，顿号、") == "1,000.5。中文，顿号、"
+    assert ocrops._unify_punctuation_width("3．5．") == "3.5."
+
+
+def test_engine_unifies_punctuation_width_after_recognition(fake_ort, tmp_path):
+    lang_chars = "A\n(\n)\n;\n?\n!\n．\n。\n，\n、\n"
+    ramp = np.broadcast_to(np.arange(80, dtype=np.uint8) * 3, (40, 80))
+    img = Image.fromarray(np.repeat(ramp[:, :, None], 3, axis=2))
+    _FakeSession.handlers["det.onnx"] = _single_box_det()
+    _FakeSession.handlers["cls.onnx"] = np.array([[0.99, 0.01]], dtype=np.float32)
+    outputs = iter(
+        [
+            _logits_from_indices(list(range(1, 11)), vocab=12, prob=0.95),
+            _logits_from_indices([0], vocab=12, prob=0.99),
+        ]
+    )
+    _FakeSession.handlers["rec.onnx"] = lambda _tensor: next(outputs)
+    engine = OcrEngine(resolve_ocr_model_dir("ch", _offline_dir(tmp_path, lang_chars)))
+
+    boxes = engine.recognize(img)
+
+    assert [box.text for box in boxes] == ["A（）；？！.。，、"]
 
 
 def test_engine_empty_and_low_confidence_return_empty_list(fake_ort, tmp_path):
