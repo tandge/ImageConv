@@ -282,6 +282,39 @@ def test_mixed_cjk_latin_row_joining_keeps_all_characters(tmp_path, monkeypatch)
     _assert_clean_package(dst)
 
 
+def test_skewed_photo_wrapped_lines_stay_in_reading_order(tmp_path, monkeypatch):
+    # Regression for issue #102: padded OCR boxes of wrapped lines on a
+    # slightly skewed photo overlap vertically by more than half a box height
+    # while spanning the same x range.  Row clustering used to merge them and
+    # sort by x0, putting the continuation line (which starts farther left)
+    # before its first line; reading order must remain top-to-bottom.
+    src = _png(tmp_path, "src/skewed.png", (600, 500))
+    boxes = [
+        _box(
+            "5.有一些最简真分数，它们的分子与分母的乘积都等于 140.把所有这样的分数从小",
+            60,
+            100,
+            560,
+            180,
+        ),
+        _box("到大排列，其中第三个分数是多少？", 20, 140, 310, 200),
+        _box("6.小高在做一道计算两位数乘以两位数的乘法题时", 55, 210, 555, 260),
+        _box("8.甲、乙、丙三人打靶，每人打三枪", 50, 300, 570, 380),
+        _box("三人各自中靶的环数之积都是 60，且环数是不超过 10 的自然数", 10, 330, 575, 410),
+        _box("那一枪是谁打的？", 10, 420, 130, 450),
+    ]
+    engine = FakeEngine(boxes)
+    _patch_engine(monkeypatch, engine)
+    dst = _make_output(tmp_path, "skewed.docx")
+
+    result = docxops.export_docx_item(src, dst, ConvertOptions())
+
+    assert result.dst == dst
+    document = _open_doc(dst)
+    assert _nonempty_texts(document) == [box.text for box in boxes]
+    _assert_clean_package(dst)
+
+
 def test_font_sizes_are_clamped_to_6_72pt_and_positions_follow_coordinates(tmp_path, monkeypatch):
     src = _png(tmp_path, "src/fonts.png", (300, 300))
     boxes = [

@@ -605,7 +605,27 @@ def _drop_boxes_inside_images(
     return kept
 
 
+def _horizontal_overlap_ratio(box: _BoxLayout, other: _BoxLayout) -> float:
+    """Return the horizontal overlap relative to the narrower box width."""
+    overlap = min(box.x1, other.x1) - max(box.x0, other.x0)
+    if overlap <= 0.0:
+        return 0.0
+    min_width = min(box.x1 - box.x0, other.x1 - other.x0)
+    if min_width <= 0.0:
+        return 1.0
+    return overlap / min_width
+
+
 def _cluster_rows(boxes: Sequence[_BoxLayout]) -> list[_Row]:
+    """Group boxes into visual rows, keeping wrapped lines separate.
+
+    Boxes sharing a row are side-by-side fragments (table cells, column
+    pieces) and therefore horizontally disjoint.  On skewed phone photos the
+    padded boxes of two wrapped lines can overlap vertically by half a box
+    height or more while covering the same x range; merging them by x0 puts
+    the continuation line before its first line.  Horizontally overlapping
+    boxes are therefore kept in separate rows.
+    """
     ordered = sorted(boxes, key=lambda box: (box.center_y, box.x0))
     row_boxes: list[list[_BoxLayout]] = []
     row_centers: list[float] = []
@@ -616,6 +636,8 @@ def _cluster_rows(boxes: Sequence[_BoxLayout]) -> list[_Row]:
         target: int | None = None
         for index in range(len(row_boxes) - 1, -1, -1):
             candidate = row_boxes[index]
+            if any(_horizontal_overlap_ratio(box, other) > 0.25 for other in candidate):
+                continue
             cand_min = min(item.y0 for item in candidate)
             cand_max = max(item.y1 for item in candidate)
             overlap = min(cand_max, box.y1) - max(cand_min, box.y0)
